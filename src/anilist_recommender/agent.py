@@ -18,7 +18,6 @@ import sys
 import time
 from typing import Any, Callable
 
-from openai import OpenAI
 from rich.markup import escape
 
 from . import db as db_module
@@ -684,7 +683,7 @@ def _anchor_recommendations(
     if not nodes:
         return None
 
-    exclude = db_module.completed_or_dropped_ids(db) | {anchor["id"]}
+    exclude = db_module.excluded_from_discovery_ids(db) | {anchor["id"]}
     candidates: list[dict[str, Any]] = []
     for node in nodes:
         rating = node.get("rating")
@@ -1260,6 +1259,8 @@ def run_agent(
     # onto dark manga instead). Refuse early with an actionable hint.
     if _wants_adult(query) and not settings.allow_adult:
         return i18n.t(settings.language, "adult_disabled")
+
+    from openai import OpenAI
 
     client = OpenAI(base_url=settings.llm_base_url, api_key="no-key", timeout=180.0)
     system_prompt = build_system_prompt(load_profile(settings))

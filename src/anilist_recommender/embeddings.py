@@ -13,16 +13,17 @@ import logging
 import os
 import sqlite3
 import warnings
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # Set BEFORE importing sentence_transformers/transformers/tqdm so their notices
 # and progress bars are silenced from the very first cold load.
 os.environ.setdefault("TQDM_DISABLE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
-from sentence_transformers import SentenceTransformer  # noqa: E402
-
 from .config import Settings
+
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 _model: SentenceTransformer | None = None
 
@@ -40,6 +41,8 @@ def _quiet_hf_logs() -> None:
 def get_model(settings: Settings) -> SentenceTransformer:
     global _model
     if _model is None:
+        from sentence_transformers import SentenceTransformer
+
         _quiet_hf_logs()
         _model = SentenceTransformer(settings.embedding_model, device="cpu")
     return _model

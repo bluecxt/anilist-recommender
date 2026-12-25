@@ -449,6 +449,9 @@ def search_new_recommendations(
         conditions.append("c.source_pool IN ('DISCOVERY','BOTH')")
 
     conditions.append(_GATE_SQL)
+    conditions.append(
+        "c.media_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')"
+    )
 
     sql = _CANDIDATE_SELECT + " WHERE " + " AND ".join(conditions)
     rows = db.execute(sql, params).fetchall()
@@ -636,10 +639,14 @@ def top_by_graph_score(
     db: sqlite3.Connection, limit: int = 10, media_type: str | None = None
 ) -> list[dict[str, Any]]:
     sql = _CANDIDATE_SELECT
+    conditions = [
+        "c.media_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')"
+    ]
     params: list[Any] = []
     if media_type:
-        sql += " WHERE m.type = ?"
+        conditions.append("m.type = ?")
         params.append(media_type)
+    sql += " WHERE " + " AND ".join(conditions)
     sql += " ORDER BY c.graph_score DESC LIMIT ?"
     params.append(limit)
     return [_row_to_candidate(r) for r in db.execute(sql, params).fetchall()]
@@ -722,6 +729,14 @@ def completed_or_dropped_ids(db: sqlite3.Connection) -> set[int]:
     """Media the user already finished or abandoned — never recommend these."""
     rows = db.execute(
         "SELECT media_id FROM user_list WHERE status IN ('COMPLETED','DROPPED')"
+    ).fetchall()
+    return {int(row["media_id"]) for row in rows}
+
+
+def excluded_from_discovery_ids(db: sqlite3.Connection) -> set[int]:
+    """Media already started, paused, repeating, completed, or dropped."""
+    rows = db.execute(
+        "SELECT media_id FROM user_list WHERE status != 'PLANNING'"
     ).fetchall()
     return {int(row["media_id"]) for row in rows}
 

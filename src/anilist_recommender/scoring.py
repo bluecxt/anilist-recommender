@@ -279,7 +279,8 @@ def compute_graph_scores(
         target_id = target["id"]
         if target_id is None:
             continue
-        if status_by_id.get(target_id) in ("COMPLETED", "DROPPED"):
+        target_status = status_by_id.get(target_id)
+        if target_status and target_status != "PLANNING":
             continue
         discovered_media[target_id] = target
         current = edges[target_id].get(source_id, -10**9)
