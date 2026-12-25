@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import warnings
@@ -163,3 +164,168 @@ def query_similarities(
         similarity = 1.0 - float(row["distance"])
         similarities[row["media_id"]] = max(0.0, min(1.0, similarity))
     return similarities
+
+
+def _normalize(vec: list[float]) -> list[float] | None:
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm <= 1e-12:
+        return None
+    return [x / norm for x in vec]
+
+
+def _dot(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def compute_taste_vector(
+    weighted_vectors: list[tuple[list[float], float]],
+    negative_scale: float = 0.5,
+) -> list[float] | None:
+    """Build a unit-normalized taste centroid: positive centroid - scale * negative centroid.
+
+    Returns None when there are no positive vectors (or the result collapses to zero).
+    """
+    pos_items = [(v, w) for v, w in weighted_vectors if w > 0.0 and v]
+    if not pos_items:
+        return None
+    dim = len(pos_items[0][0])
+    pos = [0.0] * dim
+    pos_w = 0.0
+    for vec, weight in pos_items:
+        if len(vec) != dim:
+            continue
+        for i, val in enumerate(vec):
+            pos[i] += val * weight
+        pos_w += weight
+    if pos_w <= 0.0:
+        return None
+    pos = [x / pos_w for x in pos]
+
+    neg_items = [(v, -w) for v, w in weighted_vectors if w < 0.0 and len(v) == dim]
+    if neg_items and negative_scale > 0.0:
+        neg = [0.0] * dim
+        neg_w = 0.0
+        for vec, weight in neg_items:
+            for i, val in enumerate(vec):
+                neg[i] += val * weight
+            neg_w += weight
+        if neg_w > 0.0:
+            neg = [x / neg_w for x in neg]
+            pos = [p - negative_scale * n for p, n in zip(pos, neg)]
+
+    return _normalize(pos)
+
+
+def load_taste_vector(db: sqlite3.Connection) -> list[float] | None:
+    row = db.execute("SELECT value FROM meta WHERE key = 'taste_vector'").fetchone()
+    if not row or not row["value"]:
+        return None
+    try:
+        vec = json.loads(row["value"])
+        if isinstance(vec, list) and vec:
+            return [float(x) for x in vec]
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def vector_similarities(
+    db: sqlite3.Connection,
+    query_vector: list[float],
+    candidate_ids: list[int] | None = None,
+) -> dict[int, float]:
+    """Cosine similarity in [0, 1] for candidates against a precomputed unit vector."""
+    if candidate_ids is not None and not candidate_ids:
+        return {}
+    total = db.execute("SELECT COUNT(*) AS n FROM vec_media").fetchone()["n"]
+    k = max(1, int(total))
+    rows = db.execute(
+        f"SELECT media_id, distance FROM vec_media WHERE embedding MATCH ? AND k = {k}",
+        (json.dumps(query_vector),),
+    ).fetchall()
+    allowed = set(candidate_ids) if candidate_ids is not None else None
+    similarities: dict[int, float] = {}
+    for row in rows:
+        mid = int(row["media_id"])
+        if allowed is not None and mid not in allowed:
+            continue
+        similarity = 1.0 - float(row["distance"])
+        similarities[mid] = max(0.0, min(1.0, similarity))
+    return similarities
+
+
+def load_vectors_by_ids(
+    db: sqlite3.Connection, media_ids: list[int]
+) -> dict[int, list[float]]:
+    """Fetch cached unit vectors for the given media IDs (zero ML import cost)."""
+    if not media_ids:
+        return {}
+    placeholders = ",".join("?" * len(media_ids))
+    rows = db.execute(
+        f"SELECT media_id, vector FROM embedding_cache WHERE media_id IN ({placeholders})",
+        sorted(set(media_ids)),
+    ).fetchall()
+    out: dict[int, list[float]] = {}
+    for row in rows:
+        try:
+            vec = json.loads(row["vector"])
+            if isinstance(vec, list) and vec:
+                out[int(row["media_id"])] = [float(x) for x in vec]
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def mmr_rerank(
+    items: list[dict[str, Any]],
+    vectors_by_id: dict[int, list[float]],
+    root_of: dict[int, int] | None = None,
+    *,
+    limit: int,
+    lambda_param: float = 0.72,
+    max_per_franchise: int = 1,
+) -> list[dict[str, Any]]:
+    """Maximal Marginal Relevance reranking with per-franchise cap.
+
+    Assumes ``items`` are already sorted by ``final_score`` descending and that
+    vectors in ``vectors_by_id`` are unit-normalized. Falls back cleanly to
+    relevance-only ordering when vectors are missing.
+    """
+    if not items or limit <= 0:
+        return []
+    root_of = root_of or {}
+    remaining = list(items)
+    selected: list[dict[str, Any]] = []
+    franchise_counts: dict[int, int] = {}
+
+    while remaining and len(selected) < limit:
+        best_idx = -1
+        best_mmr = -1e9
+        for idx, cand in enumerate(remaining):
+            mid = int(cand["media_id"])
+            root = root_of.get(mid, mid)
+            if max_per_franchise > 0 and franchise_counts.get(root, 0) >= max_per_franchise:
+                continue
+            relevance = float(cand.get("final_score") or 0.0)
+            if not selected or mid not in vectors_by_id:
+                mmr_score = relevance
+            else:
+                vec = vectors_by_id[mid]
+                max_sim = max(
+                    (_dot(vec, vectors_by_id[int(s["media_id"])]) for s in selected if int(s["media_id"]) in vectors_by_id),
+                    default=0.0,
+                )
+                max_sim = max(0.0, min(1.0, max_sim))
+                mmr_score = lambda_param * relevance - (1.0 - lambda_param) * max_sim
+            if mmr_score > best_mmr:
+                best_mmr = mmr_score
+                best_idx = idx
+        if best_idx < 0:
+            break
+        chosen = remaining.pop(best_idx)
+        chosen_id = int(chosen["media_id"])
+        chosen_root = root_of.get(chosen_id, chosen_id)
+        franchise_counts[chosen_root] = franchise_counts.get(chosen_root, 0) + 1
+        selected.append(chosen)
+
+    return selected

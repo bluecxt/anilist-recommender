@@ -630,6 +630,24 @@ def read_meta(db: sqlite3.Connection) -> dict[str, str]:
     return {row["key"]: row["value"] for row in db.execute("SELECT key, value FROM meta")}
 
 
+def write_meta(db: sqlite3.Connection, key: str, value: str) -> None:
+    db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+
+
+def planning_candidates(
+    db: sqlite3.Connection, media_type: str | None = None
+) -> list[dict[str, Any]]:
+    """All PLANNING entries stored in `candidates` (for backlog triage)."""
+    sql = _CANDIDATE_SELECT
+    conditions = ["c.source_pool IN ('PLANNING','BOTH')"]
+    params: list[Any] = []
+    if media_type in ("ANIME", "MANGA"):
+        conditions.append("m.type = ?")
+        params.append(media_type)
+    sql += " WHERE " + " AND ".join(conditions) + " ORDER BY c.graph_score DESC"
+    return [_row_to_candidate(r) for r in db.execute(sql, params).fetchall()]
+
+
 def count_candidates(db: sqlite3.Connection) -> int:
     row = db.execute("SELECT COUNT(*) AS n FROM candidates").fetchone()
     return int(row["n"])

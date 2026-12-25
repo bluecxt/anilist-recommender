@@ -179,42 +179,65 @@ async def _sync(username: str, settings: Settings) -> None:
                 username, synced_at, settings.embedding_model,
             )
 
-            if candidates:
-                console.print("[cyan]Embedding candidates on CPU (never touches the GPU)…[/cyan]")
-                ids = [c.media_id for c in candidates]
-                texts = [embeddings.build_embedding_text(c.media) for c in candidates]
+            if candidates or works:
+                console.print("[cyan]Embedding candidates & taste profile on CPU (never touches the GPU)…[/cyan]")
+                engaged_works = [w for w in works if w.status != "PLANNING" and w.weight != 0.0]
+                cand_id_set = {c.media_id for c in candidates}
+                embed_items: list[tuple[int, dict]] = [(c.media_id, c.media) for c in candidates]
+                for w in engaged_works:
+                    if w.media_id not in cand_id_set:
+                        embed_items.append((w.media_id, w.media))
+
+                ids = [mid for mid, _ in embed_items]
+                texts = [embeddings.build_embedding_text(media) for _, media in embed_items]
                 hashes = [embeddings.content_hash(settings, text) for text in texts]
 
                 cache = db_module.load_embedding_cache(connection, settings.embedding_model)
                 reused: list[tuple[int, list[float]]] = []
                 to_embed: list[int] = []
+                vector_by_id: dict[int, list[float]] = {}
                 for index, media_id in enumerate(ids):
                     entry = cache.get(media_id)
                     if entry is not None and entry[0] == hashes[index]:
                         reused.append((media_id, entry[1]))
+                        vector_by_id[media_id] = entry[1]
                     else:
                         to_embed.append(index)
 
                 new_entries: list[tuple[int, str, list[float]]] = []
-                if reused:
-                    embeddings.store_vectors(connection, reused)
                 if to_embed:
                     with Progress(
                         SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
                         BarColumn(), TextColumn("{task.completed}/{task.total}"), TimeElapsedColumn(),
                     ) as progress:
-                        task = progress.add_task("Embedding candidates", total=len(to_embed))
+                        task = progress.add_task("Embedding works", total=len(to_embed))
                         for start in range(0, len(to_embed), 32):
                             chunk = to_embed[start : start + 32]
                             chunk_ids = [ids[i] for i in chunk]
                             vectors = embeddings.embed_texts([texts[i] for i in chunk], settings)
-                            pairs = list(zip(chunk_ids, vectors))
-                            embeddings.store_vectors(connection, pairs)
-                            new_entries.extend(
-                                (media_id, hashes[index], vector)
-                                for (media_id, vector), index in zip(pairs, chunk)
-                            )
+                            for media_id, vector, index in zip(chunk_ids, vectors, chunk):
+                                vector_by_id[media_id] = vector
+                                new_entries.append((media_id, hashes[index], vector))
                             progress.advance(task, len(chunk))
+
+                cand_vectors = [
+                    (c.media_id, vector_by_id[c.media_id])
+                    for c in candidates
+                    if c.media_id in vector_by_id
+                ]
+                if cand_vectors:
+                    embeddings.store_vectors(connection, cand_vectors)
+
+                taste_vec = embeddings.compute_taste_vector(
+                    [
+                        (vector_by_id[w.media_id], w.weight)
+                        for w in engaged_works
+                        if w.media_id in vector_by_id
+                    ]
+                )
+                if taste_vec is not None:
+                    db_module.write_meta(connection, "taste_vector", json.dumps(taste_vec))
+
                 db_module.save_embedding_cache(connection, settings.embedding_model, new_entries)
                 db_module.prune_embedding_cache(connection, settings.embedding_model, set(ids))
                 if reused:
@@ -317,12 +340,30 @@ def profile() -> None:
             "SELECT ROUND(AVG(z_score), 3) AS avg_z, ROUND(AVG(affinity_weight), 3) AS avg_w "
             "FROM user_list WHERE status != 'PLANNING'"
         ).fetchone()
-        top_anime = db_module.top_by_graph_score(
-            connection, 10, "ANIME", allow_adult=settings.allow_adult
+        top_anime_pool = db_module.top_by_graph_score(
+            connection, 40, "ANIME", allow_adult=settings.allow_adult
         )
-        top_manga = db_module.top_by_graph_score(
-            connection, 10, "MANGA", allow_adult=settings.allow_adult
+        top_manga_pool = db_module.top_by_graph_score(
+            connection, 40, "MANGA", allow_adult=settings.allow_adult
         )
+        prequel_of, parent_of = scoring.derive_prequel_parent_maps(
+            db_module.franchise_triples(connection)
+        )
+        pool_ids = [int(c["media_id"]) for c in top_anime_pool + top_manga_pool]
+        vectors_by_id = embeddings.load_vectors_by_ids(connection, pool_ids)
+        root_of = {mid: scoring.chain_root(mid, prequel_of, parent_of) for mid in pool_ids}
+
+        def _diversify(pool: list[dict]) -> list[dict]:
+            if not pool:
+                return []
+            max_g = max(float(c["graph_score"] or 0.0) for c in pool) or 1.0
+            scored = [{**c, "final_score": float(c["graph_score"] or 0.0) / max_g} for c in pool]
+            return embeddings.mmr_rerank(
+                scored, vectors_by_id, root_of, limit=10, lambda_param=0.72, max_per_franchise=1
+            )
+
+        top_anime = _diversify(top_anime_pool)
+        top_manga = _diversify(top_manga_pool)
     finally:
         connection.close()
 
@@ -369,6 +410,100 @@ def profile() -> None:
 
     console.print(_candidate_table("Top 10 latent — ANIME", top_anime, settings.title_language))
     console.print(_candidate_table("Top 10 latent — MANGA / LN / Manhwa", top_manga, settings.title_language))
+
+
+# --------------------------------------------------------------------------- triage
+
+
+@app.command()
+def triage(
+    media: str = typer.Option("ALL", "--media", help="ANIME | MANGA | ALL"),
+    limit: int = typer.Option(12, "--limit", help="Max rows per bucket"),
+) -> None:
+    """Triage your PLANNING backlog into Start / Keep / Consider dropping."""
+    settings = get_settings()
+    _require_synced(settings)
+
+    media_type = media.upper()
+    if media_type not in ("ANIME", "MANGA", "ALL"):
+        console.print("[red]--media must be ANIME, MANGA or ALL.[/red]")
+        raise typer.Exit(1)
+
+    connection = db_module.connect(settings.db_path)
+    try:
+        rows = db_module.planning_candidates(
+            connection, None if media_type == "ALL" else media_type
+        )
+        taste_vec = embeddings.load_taste_vector(connection)
+        taste_sims = (
+            embeddings.vector_similarities(
+                connection, taste_vec, [int(r["media_id"]) for r in rows]
+            )
+            if taste_vec and rows
+            else {}
+        )
+    finally:
+        connection.close()
+
+    if not rows:
+        console.print("[yellow]Ta PLANNING est vide (ou aucun média correspondant).[/yellow]")
+        return
+
+    ranked = agent.rank_candidates(
+        rows, {}, False, settings, taste_similarities=taste_sims or None
+    )
+    start_now: list[dict] = []
+    keep: list[dict] = []
+    drop_candidates: list[dict] = []
+    for item in ranked:
+        gs = float(item.get("graph_score") or 0.0)
+        warnings = item.get("negative_warnings") or []
+        positives = item.get("positive_sources") or []
+        if gs < 0 or (warnings and not positives):
+            drop_candidates.append(item)
+        elif gs >= 5.0 or (item.get("taste_similarity") or 0.0) >= 0.80:
+            start_now.append(item)
+        else:
+            keep.append(item)
+
+    has_taste = bool(taste_sims)
+
+    def _render_bucket(title: str, style: str, items: list[dict]) -> None:
+        if not items:
+            return
+        table = Table(title=f"[{style}]{title} ({len(items)})[/{style}]")
+        table.add_column("#", justify="right")
+        table.add_column("Title")
+        table.add_column("Type")
+        table.add_column("Format")
+        table.add_column("GraphScore", justify="right")
+        if has_taste:
+            table.add_column("Taste", justify="right")
+        table.add_column("Score", justify="right")
+        for idx, item in enumerate(items[:limit], start=1):
+            row_vals = [
+                str(idx),
+                agent.anilist_link(
+                    pick_title(item, settings.title_language), item["type"], item["media_id"]
+                ),
+                item["type"],
+                item["format"] or "—",
+                agent._heat(float(item["graph_score"] or 0.0), -10.0, 40.0, f"{item['graph_score']:.2f}"),
+            ]
+            if has_taste:
+                ts = item.get("taste_similarity")
+                row_vals.append(f"{ts:.2f}" if ts is not None else "—")
+            row_vals.append(f"{item['final_score']:.2f}")
+            table.add_row(*row_vals)
+        console.print(table)
+
+    console.print(
+        f"[bold]Triage PLANNING[/bold] — {len(rows)} titres"
+        + (" (taste_vec actif)" if has_taste else " (relance `sync` pour activer taste_vec)")
+    )
+    _render_bucket("À lancer", "green", start_now)
+    _render_bucket("À garder", "cyan", keep)
+    _render_bucket("À purger ?", "red", drop_candidates)
 
 
 # --------------------------------------------------------------------------- sequels

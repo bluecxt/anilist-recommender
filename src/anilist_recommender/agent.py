@@ -24,6 +24,7 @@ from . import db as db_module
 from . import embeddings as embeddings_module
 from . import graphql_client as gc_module
 from . import i18n
+from . import scoring as scoring_module
 from .config import Settings, pick_title
 
 MAX_TOOL_ROUNDS = 8
@@ -339,19 +340,25 @@ def rank_candidates(
     similarities: dict[int, float],
     has_query: bool,
     settings: Settings,
+    *,
+    taste_similarities: dict[int, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Final blended score per candidate.
 
     Components (P2 #10 / #12):
     * graph_norm — rank-percentile of the amortized GraphScore (see scoring.py);
-    * similarity — cosine vs the semantic query (only when the user asked one);
+    * similarity — cosine vs the semantic query (only when the user asked one),
+      or vs the precomputed ``taste_vec`` centroid when no query is given;
     * planning — bonus for titles already in the planning list, **decayed with
       a 2-year half-life** when the entry has been sleeping there untouched
       (``updated_at`` from AniList) — a 3-year-old plan is a weak signal;
     * quality — Bayesian-ish quality factor ``min(1, averageScore/75)``, neutral
       0.5 when the community score is unknown (unreleased/obscure).
 
-    Weights: 0.45/0.30/0.10/0.15 with a semantic query, 0.75/0.15/0.10 without.
+    Weights:
+    * with semantic query: 0.45 graph / 0.30 similarity / 0.10 planning / 0.15 quality
+    * without query, with taste_vec: 0.55 graph / 0.20 taste / 0.10 planning / 0.15 quality
+    * without either: 0.75 graph / 0.15 quality / 0.10 planning
     """
     if not rows:
         return []
@@ -368,11 +375,13 @@ def rank_candidates(
     else:
         rank_norm[0] = 1.0 if scores[0] > 0 else 0.0
 
+    has_taste = bool(taste_similarities) and not has_query
     now = time.time()
     ranked: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
         graph_norm = rank_norm[index]
         similarity = similarities.get(row["media_id"], 0.0)
+        taste_sim = taste_similarities.get(row["media_id"], 0.0) if taste_similarities else 0.0
         planning = row["planning_bonus"] or 0.0
         decay = 1.0
         if planning > 0:
@@ -383,11 +392,12 @@ def rank_candidates(
                 planning = planning * decay
         average = row.get("average_score") or 0
         quality = min(1.0, float(average) / 75.0) if average else 0.5
-        final = (
-            graph_norm * 0.45 + similarity * 0.30 + planning * 0.10 + quality * 0.15
-            if has_query
-            else graph_norm * 0.75 + quality * 0.15 + planning * 0.10
-        )
+        if has_query:
+            final = graph_norm * 0.45 + similarity * 0.30 + planning * 0.10 + quality * 0.15
+        elif has_taste:
+            final = graph_norm * 0.55 + taste_sim * 0.20 + planning * 0.10 + quality * 0.15
+        else:
+            final = graph_norm * 0.75 + quality * 0.15 + planning * 0.10
         ranked.append(
             {
                 "media_id": row["media_id"],
@@ -409,6 +419,7 @@ def rank_candidates(
                 "status": "IN_PLANNING" if planning > 0 else "DISCOVERY",
                 "graph_score": round(row["graph_score"] or 0.0, 3),
                 "semantic_similarity": round(similarity, 3) if has_query else None,
+                "taste_similarity": round(taste_sim, 3) if has_taste else None,
                 "quality_factor": round(quality, 3),
                 "planning_decay": round(decay, 3) if planning > 0 else None,
                 "final_score": round(final, 4),
@@ -770,10 +781,11 @@ def _search_new(
         semantic = query
 
     has_query = bool(semantic)
-    # When semantic similarity or anchor proximity will re-rank the pool, fetch a
-    # broader set than `target_limit` so good matches aren't clipped out before
-    # vector scoring runs.
-    pool_limit = max(fetch_limit, 100) if (has_query or anchor is not None) else fetch_limit
+    taste_vector = None if (has_query or anchor is not None) else embeddings_module.load_taste_vector(db)
+    # When semantic similarity, taste centroid, or anchor proximity will re-rank
+    # the pool, fetch a broader set than `target_limit` so good matches aren't
+    # clipped out before vector scoring runs (and MMR has diversity headroom).
+    pool_limit = max(fetch_limit, 100) if (has_query or anchor is not None or taste_vector) else max(fetch_limit * 3, 30)
 
     rows = db_module.search_new_recommendations(
         db,
@@ -792,6 +804,7 @@ def _search_new(
     )
 
     similarities: dict[int, float] = {}
+    taste_sims: dict[int, float] | None = None
     if anchor is not None:
         anchor_title = anchor.get("title_english") or anchor.get("title_romaji") or ""
         print(f"→ resolved anchor: {anchor_title} (#{anchor['id']})", file=sys.stderr)
@@ -809,10 +822,34 @@ def _search_new(
     elif has_query:
         ids = [row["media_id"] for row in rows]
         similarities = embeddings_module.query_similarities(db, semantic, ids, settings)
+    elif taste_vector is not None:
+        ids = [row["media_id"] for row in rows]
+        taste_sims = embeddings_module.vector_similarities(db, taste_vector, ids)
 
-    ranked = rank_candidates(rows, similarities, has_query, settings)
+    ranked = rank_candidates(rows, similarities, has_query, settings, taste_similarities=taste_sims)
+
+    # Diversify with MMR + 1 entry per franchise root so a single studio/saga
+    # doesn't flood the list.
+    prequel_of, parent_of = scoring_module.derive_prequel_parent_maps(
+        db_module.franchise_triples(db)
+    )
+    root_of = {
+        int(item["media_id"]): scoring_module.chain_root(int(item["media_id"]), prequel_of, parent_of)
+        for item in ranked
+    }
+    vectors_by_id = embeddings_module.load_vectors_by_ids(
+        db, [int(item["media_id"]) for item in ranked]
+    )
+    diverse_limit = fetch_limit if rerank else target_limit
+    ranked = embeddings_module.mmr_rerank(
+        ranked,
+        vectors_by_id,
+        root_of,
+        limit=diverse_limit,
+        lambda_param=0.72,
+        max_per_franchise=1,
+    )
     if rerank:
-        ranked = ranked[:fetch_limit]
         print(f"→ logit reranking ({len(ranked)} candidates)…", file=sys.stderr)
         ranked = jev_logit_rerank(client, settings, query, filter_question, ranked)
     return ranked[:target_limit]
