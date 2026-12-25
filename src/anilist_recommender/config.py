@@ -21,6 +21,7 @@ re-builds them from AniList).
 from __future__ import annotations
 
 import os
+import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,8 @@ CONFIG_FILENAME = "config.toml"
 # sqlite-vec virtual table at sync time.
 EMBEDDING_DIMS: dict[str, int] = {
     "intfloat/multilingual-e5-small": 384,
+    "intfloat/multilingual-e5-base": 768,
+    "intfloat/multilingual-e5-large": 1024,
     "BAAI/bge-m3": 1024,
 }
 
@@ -142,8 +145,17 @@ def _load_config_file(path: Path | None) -> dict:
     try:
         with path.open("rb") as handle:
             return tomllib.load(handle)
-    except (tomllib.TOMLDecodeError, OSError):
-        # A malformed config must never crash the CLI — fall back to defaults.
+    except tomllib.TOMLDecodeError as exc:
+        print(
+            f"Warning: malformed config file {path} ({exc}) — falling back to defaults.",
+            file=sys.stderr,
+        )
+        return {}
+    except OSError as exc:
+        print(
+            f"Warning: could not read config file {path} ({exc}) — falling back to defaults.",
+            file=sys.stderr,
+        )
         return {}
 
 

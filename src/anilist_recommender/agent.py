@@ -499,8 +499,8 @@ def _wants_movies(query: str) -> bool:
 
 
 _ADULT_HINT = re.compile(
-    r"\b(hentai|adult|adulte|ecchi|nudit[ée]|18\+|sexuel(?:le)?s?|"
-    r"[ée]rotique|porno?|hardcore)\b",
+    r"\b(hentai|18\+|nsfw|porno?|hardcore|[ée]rotique|erotic|"
+    r"contenu\s+adulte|adult\s+content|pour\s+adultes?)\b",
     re.IGNORECASE,
 )
 
@@ -508,6 +508,32 @@ _ADULT_HINT = re.compile(
 def _wants_adult(query: str) -> bool:
     """Detect an explicit adult-content request (only honoured when allow_adult)."""
     return bool(_ADULT_HINT.search(query or ""))
+
+
+_SIMILAR_HINT = re.compile(
+    r"\b(comme|genre|style|proche\s+de|similaire|ressembl\w*|like|similar\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+def _wants_similar(query: str) -> bool:
+    """True when the query explicitly asks for recommendations similar to a named title."""
+    return bool(_SIMILAR_HINT.search(query or ""))
+
+
+def _normalize_category(value: Any) -> str:
+    raw = _to_str(value, "ANIME").upper().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "MANHUA": "MANHWA",
+        "NOVEL": "LIGHT_NOVEL",
+        "LN": "LIGHT_NOVEL",
+        "ONESHOT": "ONE_SHOT",
+        "PRINT": "ANY_PRINT",
+        "BOTH": "ANY",
+        "ALL": "ANY",
+    }
+    raw = aliases.get(raw, raw)
+    return raw if raw in db_module._CATEGORY_MAP else "ANIME"
 
 
 _NEGATION_HINT = re.compile(
@@ -671,7 +697,13 @@ def _anchor_candidate(media: dict[str, Any], rating: int, anchor: dict[str, Any]
 
 
 def _anchor_recommendations(
-    settings: Settings, db: Any, anchor: dict[str, Any], limit: int
+    settings: Settings,
+    db: Any,
+    anchor: dict[str, Any],
+    limit: int,
+    *,
+    category: str | None = None,
+    excluded: list[str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Fetch the anchor's own AniList community recommendations ('similar to X').
 
@@ -695,6 +727,7 @@ def _anchor_recommendations(
         return None
 
     exclude = db_module.excluded_from_discovery_ids(db) | {anchor["id"]}
+    excluded_terms = [t.strip().lower() for t in (excluded or []) if t.strip()]
     candidates: list[dict[str, Any]] = []
     for node in nodes:
         rating = node.get("rating")
@@ -704,6 +737,38 @@ def _anchor_recommendations(
         media = gc_module.normalize_media(raw)
         if media.get("id") in exclude:
             continue
+        if media.get("is_adult") and not settings.allow_adult:
+            continue
+        if category == "ANIME" and media.get("type") != "ANIME":
+            continue
+        if category == "MANGA" and not (
+            media.get("type") == "MANGA"
+            and media.get("format") == "MANGA"
+            and media.get("country_of_origin") == "JP"
+        ):
+            continue
+        if category == "LIGHT_NOVEL" and not (
+            media.get("type") == "MANGA" and media.get("format") == "NOVEL"
+        ):
+            continue
+        if category == "MANHWA" and not (
+            media.get("type") == "MANGA"
+            and media.get("format") == "MANGA"
+            and media.get("country_of_origin") in ("KR", "CN")
+        ):
+            continue
+        if category == "ONE_SHOT" and not (
+            media.get("type") == "MANGA" and media.get("format") == "ONE_SHOT"
+        ):
+            continue
+        if category == "ANY_PRINT" and media.get("type") != "MANGA":
+            continue
+        if excluded_terms:
+            haystack = {g.lower() for g in (media.get("genres") or [])} | {
+                t.lower() for t in (media.get("tags") or [])
+            }
+            if any(term in item for term in excluded_terms for item in haystack):
+                continue
         candidates.append(_anchor_candidate(media, int(rating), anchor, settings))
 
     if not candidates:
@@ -724,10 +789,13 @@ def _search_new(
     query: str = "",
     client: Any | None = None,
 ) -> list[dict[str, Any]]:
-    # Nickname/title resolution ("genre NGNL", "like tensura"): resolve BEFORE the
-    # SQL so the anchor's own medium can drive the category (the LLM frequently
-    # picks the wrong one — e.g. ANY_PRINT for an explicit "anime" request).
-    anchor = db_module.resolve_media_by_alias(db, query) if query else None
+    # Nickname/title resolution ("genre NGNL", "like tensura"): only trigger on
+    # explicit similarity intent to avoid false positives from short titles.
+    anchor = (
+        db_module.resolve_media_by_alias(db, query)
+        if (query and _wants_similar(query))
+        else None
+    )
 
     # Adult content is often OVA/short format and lives in BOTH anime and manga, so
     # an explicit adult request widens the format/category filters and pins the pool
@@ -745,19 +813,17 @@ def _search_new(
         required = excluded = None
         adult_only = True
     else:
-        category = _to_str(args.get("category"), "ANIME")
+        raw_cat = args.get("category")
+        category = _normalize_category(raw_cat)
         if anchor is not None:
-            # "genre X" → same medium as X, and the LLM's genre/length filters are
-            # derived from a misread nickname (it can hallucinate a giant exclusion
-            # list), so drop them. Constrain the pool to titles sharing X's genres
-            # or top tags, then rank by embedding proximity to X.
-            category = "ANIME" if anchor["type"] == "ANIME" else "ANY_PRINT"
+            # Respect an explicit medium if the user requested one; otherwise
+            # default to the anchor's own medium.
+            if not raw_cat:
+                category = "ANIME" if anchor["type"] == "ANIME" else "ANY_PRINT"
             include_movies = True
             min_length = max_length = max_volumes = None
-            # Tags are the discriminating signal (genres like "Action"/"Fantasy" are
-            # too broad and would let unrelated titles through the OR filter).
             required = (anchor.get("tags") or [])[:6]
-            excluded = None
+            excluded = _to_str_list(args.get("excluded_genres_or_tags")) or None
         else:
             include_movies = _to_bool(args.get("include_movies_or_ovas")) and _wants_movies(query)
             min_length = _to_int(args.get("min_length"))
@@ -809,9 +875,18 @@ def _search_new(
         anchor_title = anchor.get("title_english") or anchor.get("title_romaji") or ""
         print(f"→ resolved anchor: {anchor_title} (#{anchor['id']})", file=sys.stderr)
         # Prefer the anchor's own community recommendations ("similar to X").
-        fetched = _anchor_recommendations(settings, db, anchor, target_limit)
+        fetched = _anchor_recommendations(
+            settings,
+            db,
+            anchor,
+            fetch_limit if rerank else target_limit,
+            category=category,
+            excluded=excluded,
+        )
         if fetched is not None:
-            return fetched
+            if rerank:
+                fetched = jev_logit_rerank(client, settings, query, filter_question, fetched)
+            return fetched[:target_limit]
         # Fall back: drop the anchor itself, rank survivors by document proximity.
         rows = [row for row in rows if row["media_id"] != anchor["id"]]
         anchor_text = embeddings_module.build_embedding_text(anchor)
@@ -1330,7 +1405,8 @@ def run_agent(
             for index, call in enumerate(message.tool_calls):
                 call_id = getattr(call, "id", None) or f"call_{index}"
                 try:
-                    args = json.loads(call.function.arguments or "{}")
+                    parsed_args = json.loads(call.function.arguments or "{}")
+                    args = parsed_args if isinstance(parsed_args, dict) else {}
                 except ValueError:
                     args = {}
                 calls.append((call_id, call.function.name, args))

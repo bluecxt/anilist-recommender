@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from typing import Any, Sequence
 
@@ -142,7 +143,8 @@ def connect(path: Any) -> sqlite3.Connection:
 
 
 def reset_schema(db: sqlite3.Connection, embedding_dim: int) -> None:
-    db.execute("PRAGMA foreign_keys=OFF")
+    # Drop tables in reverse FK dependency order (works safely inside an active
+    # transaction where `PRAGMA foreign_keys=OFF` would be a no-op).
     for table in ("candidates", "user_list", "media_recommendations", "media_relations", "media", "meta", "vec_media"):
         db.execute(f"DROP TABLE IF EXISTS {table}")
     db.execute(CREATE_MEDIA)
@@ -157,7 +159,6 @@ def reset_schema(db: sqlite3.Connection, embedding_dim: int) -> None:
         f"embedding FLOAT[{embedding_dim}] distance_metric=cosine)"
     )
     db.execute(CREATE_EMBEDDING_CACHE)
-    db.execute("PRAGMA foreign_keys=ON")
 
 
 _MEDIA_COLUMNS = (
@@ -222,7 +223,7 @@ def persist(
 
     for work in works:
         db.execute(
-            "INSERT INTO user_list (media_id, status, score, progress, progress_volumes, repeat, "
+            "INSERT OR REPLACE INTO user_list (media_id, status, score, progress, progress_volumes, repeat, "
             "updated_at, progress_ratio, z_score, affinity_weight, is_favourite) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (
@@ -325,7 +326,8 @@ def save_embedding_cache(
 
 
 def prune_embedding_cache(db: sqlite3.Connection, model: str, keep_ids: set[int]) -> None:
-    """Drop cache rows whose media is no longer a candidate."""
+    """Drop cache rows from old models or media no longer present."""
+    db.execute("DELETE FROM embedding_cache WHERE model != ?", (model,))
     if not keep_ids:
         db.execute("DELETE FROM embedding_cache WHERE model = ?", (model,))
         return
@@ -562,6 +564,7 @@ def find_cross_media_adaptations(
     only_finished_target: bool = False,
     limit: int = 15,
 ) -> list[dict[str, Any]]:
+    direction = (direction or "ANIME_TO_PRINT").upper()
     if direction == "ANIME_TO_PRINT":
         # My anime works whose SOURCE material is a manga/LN (`anime --SOURCE--> print`).
         sql = """
@@ -596,7 +599,7 @@ def find_cross_media_adaptations(
         """
 
     params: list[Any] = []
-    if target_print_format != "ANY":
+    if direction == "ANIME_TO_PRINT" and target_print_format != "ANY":
         sql += " AND mr.target_format = ?"
         params.append(target_print_format)
     if min_user_score:
@@ -692,9 +695,9 @@ def find_media_by_title(
         "average_score, popularity, episodes, chapters, volumes, genres, tags, description, "
         "prequel_id, parent_id, is_root, season_number, franchise_episodes "
         "FROM media "
-        "WHERE title_romaji LIKE ? OR title_english LIKE ? OR title_native LIKE ? "
+        "WHERE title_romaji LIKE ? OR title_english LIKE ? OR title_native LIKE ? OR synonyms LIKE ? "
         "ORDER BY popularity DESC LIMIT ?",
-        (like, like, like, limit),
+        (like, like, like, like, limit),
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -735,13 +738,18 @@ def resolve_media_by_alias(db: sqlite3.Connection, query: str) -> dict[str, Any]
             if not name:
                 continue
             lowered = str(name).lower().strip()
-            if len(lowered) < 3 or lowered not in text:
+            if len(lowered) < 3:
+                continue
+            if not re.search(r"(?<!\w)" + re.escape(lowered) + r"(?!\w)", text):
                 continue
             if best is None or len(lowered) > best[0]:
-                media["genres"] = _list(media.get("genres"))
-                media["tags"] = _list(media.get("tags"))
                 best = (len(lowered), media)
-    return best[1] if best else None
+    if not best:
+        return None
+    winner = dict(best[1])
+    winner["genres"] = _list(winner.get("genres"))
+    winner["tags"] = _list(winner.get("tags"))
+    return winner
 
 
 def get_candidate(db: sqlite3.Connection, media_id: int) -> dict[str, Any] | None:

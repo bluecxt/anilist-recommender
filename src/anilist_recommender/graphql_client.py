@@ -76,12 +76,15 @@ RECOMMENDATION_MEDIA_FIELDS = """
   format
   status
   episodes
+  duration
   chapters
   volumes
   countryOfOrigin
   averageScore
+  popularity
   isAdult
   genres
+  studios(isMain: true) { nodes { name } }
   tags { name rank isMediaSpoiler }
   description(asHtml: false)
 """
@@ -92,12 +95,23 @@ query ($userName: String) {
     id
     name
     favourites {
-      anime(perPage: 25) { nodes { id } }
-      manga(perPage: 25) { nodes { id } }
+      anime(page: 1, perPage: 50) { pageInfo { hasNextPage } nodes { id } }
+      manga(page: 1, perPage: 50) { pageInfo { hasNextPage } nodes { id } }
     }
     statistics {
       anime { count meanScore standardDeviation }
       manga { count meanScore standardDeviation }
+    }
+  }
+}
+"""
+
+FAVOURITES_PAGE_QUERY = """
+query ($userName: String, $page: Int) {
+  User(name: $userName) {
+    favourites {
+      anime(page: $page, perPage: 50) { pageInfo { hasNextPage } nodes { id } }
+      manga(page: $page, perPage: 50) { pageInfo { hasNextPage } nodes { id } }
     }
   }
 }
@@ -169,7 +183,7 @@ class AniListClient:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "anilist-recommender/0.2 (personal CLI)",
+                "User-Agent": "anilist-recommender/0.1.0 (personal CLI)",
             },
         )
         self._min_interval = max(0.0, min_interval)
@@ -251,6 +265,8 @@ class AniListClient:
 
     async def _post(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         payload = {"query": query, "variables": variables}
+        max_server_retries = 5
+        server_attempts = 0
         while True:
             await self._throttle()
             await self._wait_for_quota()
@@ -271,19 +287,30 @@ class AniListClient:
                 continue
 
             if response.status_code >= 500:
-                delay = self._backoff_delay(response.headers, 3.0)
-                logger.info("AniList HTTP %s — retrying in %.1fs", response.status_code, delay)
+                server_attempts += 1
+                if server_attempts > max_server_retries:
+                    raise AniListError(
+                        f"AniList HTTP {response.status_code} after {max_server_retries} retries"
+                    )
+                default_delay = min(30.0, 2.0 * (2 ** (server_attempts - 1)))
+                delay = self._backoff_delay(response.headers, default_delay)
+                logger.info(
+                    "AniList HTTP %s — retrying (%d/%d) in %.1fs",
+                    response.status_code, server_attempts, max_server_retries, delay,
+                )
                 await asyncio.sleep(delay)
                 continue
-
-            response.raise_for_status()
 
             try:
                 body = response.json()
             except ValueError as exc:
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as http_exc:
+                    raise AniListError(f"AniList HTTP {response.status_code}") from http_exc
                 raise AniListError("AniList returned non-JSON response") from exc
 
-            errors = body.get("errors")
+            errors = body.get("errors") if isinstance(body, dict) else None
             if errors:
                 messages = [e.get("message", "") or "" for e in errors]
                 if any("Too Many Requests" in m or e.get("status") == 429 for m, e in zip(messages, errors)):
@@ -296,7 +323,12 @@ class AniListClient:
                     continue
                 raise AniListError("GraphQL error: " + "; ".join(messages))
 
-            data = body.get("data")
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise AniListError(f"AniList HTTP {response.status_code}") from exc
+
+            data = body.get("data") if isinstance(body, dict) else None
             if data is None:
                 raise AniListError("AniList returned no `data` payload")
             return data
@@ -308,9 +340,34 @@ class AniListClient:
             raise AniListError(f"AniList user '{username}' not found")
         return user
 
+    async def fetch_all_favourite_ids(self, username: str, user: dict[str, Any]) -> set[int]:
+        """Collect all favourite media IDs, paginating past AniList's 50-item page cap."""
+        ids = favourite_ids(user)
+        favs = user.get("favourites") or {}
+        anime_more = bool(((favs.get("anime") or {}).get("pageInfo") or {}).get("hasNextPage"))
+        manga_more = bool(((favs.get("manga") or {}).get("pageInfo") or {}).get("hasNextPage"))
+        page = 2
+        while (anime_more or manga_more) and page <= 20:
+            data = await self._post(FAVOURITES_PAGE_QUERY, {"userName": username, "page": page})
+            paged_user = data.get("User") or {}
+            ids |= favourite_ids(paged_user)
+            pf = paged_user.get("favourites") or {}
+            anime_more = bool(((pf.get("anime") or {}).get("pageInfo") or {}).get("hasNextPage"))
+            manga_more = bool(((pf.get("manga") or {}).get("pageInfo") or {}).get("hasNextPage"))
+            page += 1
+        return ids
+
     async def fetch_media_list(self, username: str, media_type: str) -> list[dict[str, Any]]:
-        entries: list[dict[str, Any]] = []
-        chunk = 0
+        status_priority = {
+            "REPEATING": 6,
+            "CURRENT": 5,
+            "COMPLETED": 4,
+            "PAUSED": 3,
+            "DROPPED": 2,
+            "PLANNING": 1,
+        }
+        by_media_id: dict[int, dict[str, Any]] = {}
+        chunk = 1
         per_chunk = 500
         while True:
             data = await self._post(
@@ -320,12 +377,26 @@ class AniListClient:
             collection = data.get("MediaListCollection") or {}
             for group in collection.get("lists") or []:
                 for entry in group.get("entries") or []:
-                    if entry.get("media"):
-                        entries.append(entry)
+                    media = entry.get("media")
+                    mid = (media or {}).get("id")
+                    if mid is None:
+                        continue
+                    mid = int(mid)
+                    existing = by_media_id.get(mid)
+                    if existing is None:
+                        by_media_id[mid] = entry
+                        continue
+                    new_p = status_priority.get(entry.get("status") or "", 0)
+                    old_p = status_priority.get(existing.get("status") or "", 0)
+                    if new_p > old_p or (
+                        new_p == old_p
+                        and int(entry.get("updatedAt") or 0) > int(existing.get("updatedAt") or 0)
+                    ):
+                        by_media_id[mid] = entry
             if not collection.get("hasNextChunk"):
                 break
             chunk += 1
-        return entries
+        return list(by_media_id.values())
 
     async def fetch_recommendations(self, media_id: int, per_page: int = 15) -> list[dict[str, Any]]:
         data = await self._post(RECOMMENDATIONS_QUERY, {"mediaId": media_id, "perPage": per_page})
@@ -367,24 +438,6 @@ class AniListClient:
                 node = edge.get("node")
                 if source_id is not None and relation_type and node:
                     edges.append((source_id, relation_type, node))
-        return edges
-
-    async def fetch_relations_bulk(
-        self, ids: list[int], chunk_size: int = 4
-    ) -> list[tuple[int, str, dict[str, Any]]]:
-        """Fetch `relations` for many media, batched; retries per-item on failure."""
-        edges: list[tuple[int, str, dict[str, Any]]] = []
-        for start in range(0, len(ids), chunk_size):
-            chunk = ids[start : start + chunk_size]
-            try:
-                edges.extend(await self.fetch_relations_chunk(chunk))
-            except AniListError as exc:
-                logger.info("bulk relations chunk failed (%s) — retrying one-by-one", exc)
-                for media_id in chunk:
-                    try:
-                        edges.extend(await self.fetch_relations_chunk([media_id]))
-                    except AniListError as exc2:
-                        logger.info("relations for #%s failed: %s", media_id, exc2)
         return edges
 
 

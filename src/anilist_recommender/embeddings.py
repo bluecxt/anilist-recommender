@@ -98,6 +98,9 @@ def content_hash(settings: Settings, text: str) -> str:
     return hashlib.sha256((settings.embedding_doc_prefix + text).encode("utf-8")).hexdigest()
 
 
+_MAX_VEC_KNN = 4096
+
+
 def neighbor_similarities(
     db: sqlite3.Connection,
     anchor_text: str,
@@ -115,7 +118,7 @@ def neighbor_similarities(
         return {}
     anchor_vector = embed_texts([anchor_text], settings)[0]
     total = db.execute("SELECT COUNT(*) AS n FROM vec_media").fetchone()["n"]
-    k = max(1, int(total))
+    k = max(1, min(int(total), _MAX_VEC_KNN))
     rows = db.execute(
         "SELECT media_id, distance FROM vec_media WHERE embedding MATCH ? AND k = ?",
         (json.dumps(anchor_vector), k),
@@ -153,7 +156,7 @@ def query_similarities(
     # top-N nearest neighbours of the query can be other media, and then the
     # filtered candidates would wrongly fall back to 0.0 similarity.
     total = db.execute("SELECT COUNT(*) AS n FROM vec_media").fetchone()["n"]
-    k = max(1, int(total))
+    k = max(1, min(int(total), _MAX_VEC_KNN))
     sql = (
         "SELECT media_id, distance FROM vec_media "
         f"WHERE embedding MATCH ? AND k = {k}"
@@ -238,7 +241,7 @@ def vector_similarities(
     if candidate_ids is not None and not candidate_ids:
         return {}
     total = db.execute("SELECT COUNT(*) AS n FROM vec_media").fetchone()["n"]
-    k = max(1, int(total))
+    k = max(1, min(int(total), _MAX_VEC_KNN))
     rows = db.execute(
         f"SELECT media_id, distance FROM vec_media WHERE embedding MATCH ? AND k = {k}",
         (json.dumps(query_vector),),
@@ -255,16 +258,19 @@ def vector_similarities(
 
 
 def load_vectors_by_ids(
-    db: sqlite3.Connection, media_ids: list[int]
+    db: sqlite3.Connection, media_ids: list[int], model: str | None = None
 ) -> dict[int, list[float]]:
     """Fetch cached unit vectors for the given media IDs (zero ML import cost)."""
-    if not media_ids:
+    unique_ids = sorted({int(mid) for mid in media_ids})
+    if not unique_ids:
         return {}
-    placeholders = ",".join("?" * len(media_ids))
-    rows = db.execute(
-        f"SELECT media_id, vector FROM embedding_cache WHERE media_id IN ({placeholders})",
-        sorted(set(media_ids)),
-    ).fetchall()
+    placeholders = ",".join("?" * len(unique_ids))
+    sql = f"SELECT media_id, vector FROM embedding_cache WHERE media_id IN ({placeholders})"
+    params: list[Any] = list(unique_ids)
+    if model:
+        sql += " AND model = ?"
+        params.append(model)
+    rows = db.execute(sql, params).fetchall()
     out: dict[int, list[float]] = {}
     for row in rows:
         try:
@@ -274,6 +280,28 @@ def load_vectors_by_ids(
         except (TypeError, ValueError):
             continue
     return out
+
+
+def cosine_similarities_for_ids(
+    db: sqlite3.Connection,
+    query_vector: list[float],
+    candidate_ids: list[int],
+    model: str | None = None,
+) -> dict[int, float]:
+    """Exact cosine similarity in [0, 1] computed directly on cached unit vectors.
+
+    Avoids sqlite-vec's hard ``k <= 4096`` cap and never clips filtered pools.
+    """
+    vectors = load_vectors_by_ids(db, candidate_ids, model=model)
+    if not vectors or not query_vector:
+        return {}
+    dim = len(query_vector)
+    similarities: dict[int, float] = {}
+    for mid, vec in vectors.items():
+        if len(vec) != dim:
+            continue
+        similarities[mid] = max(0.0, min(1.0, _dot(query_vector, vec)))
+    return similarities
 
 
 def mmr_rerank(

@@ -58,7 +58,7 @@ async def _sync(username: str, settings: Settings) -> None:
             anime_entries = await client.fetch_media_list(username, "ANIME")
             manga_entries = await client.fetch_media_list(username, "MANGA")
         entries = anime_entries + manga_entries
-        fav_ids = gc.favourite_ids(user)
+        fav_ids = await client.fetch_all_favourite_ids(username, user)
         stats = gc.user_statistics(user)
 
         works = scoring.build_works(entries, fav_ids, stats)
@@ -290,8 +290,10 @@ def _require_synced(settings: Settings) -> None:
     try:
         connection = db_module.connect(settings.db_path)
         try:
+            meta = db_module.read_meta(connection)
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(media)")}
-            version = int(db_module.read_meta(connection).get("schema_version", "0") or 0)
+            version = int(meta.get("schema_version", "0") or 0)
+            stored_model = meta.get("embedding_model")
         finally:
             connection.close()
     except Exception:
@@ -303,6 +305,12 @@ def _require_synced(settings: Settings) -> None:
         or version < db_module.SCHEMA_VERSION
     ):
         console.print("[red]Database schema is outdated — run `anilist-rec sync` again.[/red]")
+        raise typer.Exit(1)
+    if stored_model and stored_model != settings.embedding_model:
+        console.print(
+            f"[red]Embedding model changed ({stored_model} → {settings.embedding_model}) — "
+            "run `anilist-rec sync` again.[/red]"
+        )
         raise typer.Exit(1)
 
 
