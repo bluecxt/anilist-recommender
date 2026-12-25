@@ -498,6 +498,7 @@ def find_unseen_franchise_entries(
     target_formats: Sequence[str] | None = None,
     min_parent_score: int = 0,
     include_unreleased: bool = False,
+    source_media_id: int | None = None,
     limit: int = 25,
 ) -> list[dict[str, Any]]:
     relation_types = list(relation_types or ["SEQUEL", "SIDE_STORY"])
@@ -511,12 +512,17 @@ def find_unseen_franchise_entries(
     FROM media_relations mr
     JOIN user_list ul ON ul.media_id = mr.source_id
     JOIN media m ON m.id = mr.source_id
-    WHERE ul.status IN ('COMPLETED','CURRENT','PAUSED')
+    WHERE ul.status IN ('COMPLETED','REPEATING','CURRENT','PAUSED')
+      AND ul.affinity_weight > 0
       AND mr.relation_type IN ({placeholders})
-      AND mr.target_id NOT IN (SELECT media_id FROM user_list WHERE status = 'COMPLETED')
+      AND mr.target_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')
     """
     sql = sql.replace("{placeholders}", ",".join("?" * len(relation_types)))
     params.extend(relation_types)
+
+    if source_media_id is not None:
+        sql += " AND mr.source_id = ?"
+        params.append(source_media_id)
 
     if source_type in ("ANIME", "MANGA"):
         sql += " AND m.type = ?"
@@ -562,27 +568,79 @@ def find_cross_media_adaptations(
     target_print_format: str = "ANY",
     min_user_score: int = 0,
     only_finished_target: bool = False,
+    source_media_id: int | None = None,
     limit: int = 15,
 ) -> list[dict[str, Any]]:
     direction = (direction or "ANIME_TO_PRINT").upper()
+    params: list[Any] = []
     if direction == "ANIME_TO_PRINT":
-        # My anime works whose SOURCE material is a manga/LN (`anime --SOURCE--> print`).
-        sql = """
-        SELECT mr.*, ul.affinity_weight AS parent_weight, ul.score AS parent_score,
-               m.title_romaji AS source_title_romaji, m.title_english AS source_title_english,
-               m.title_native AS source_title_native,
-               m.format AS source_format, m.type AS source_type
-        FROM media_relations mr
-        JOIN user_list ul ON ul.media_id = mr.source_id
-        JOIN media m ON m.id = mr.source_id
-        WHERE m.type = 'ANIME'
-          AND mr.relation_type = 'SOURCE'
-          AND mr.target_type = 'MANGA'
-          AND ul.status IN ('COMPLETED','CURRENT','PAUSED')
-          AND mr.target_id NOT IN (SELECT media_id FROM user_list WHERE status = 'COMPLETED')
+        # Direct edges (anime --SOURCE/ADAPTATION--> print) plus 2-hop
+        # anime --SOURCE--> novel --ADAPTATION--> manga when available locally.
+        extra_filters = ""
+        if target_print_format != "ANY":
+            extra_filters += " AND target_format = ?"
+        if min_user_score:
+            extra_filters += " AND parent_score >= ?"
+        if only_finished_target:
+            extra_filters += " AND target_status = 'FINISHED'"
+        if source_media_id is not None:
+            extra_filters += " AND source_id = ?"
+
+        sql = f"""
+        SELECT * FROM (
+          SELECT mr.source_id, mr.target_id, mr.relation_type, mr.target_type, mr.target_format,
+                 mr.target_country, mr.target_status, mr.target_title_romaji,
+                 mr.target_title_english, mr.target_title_native, mr.target_episodes,
+                 mr.target_chapters, mr.target_volumes, mr.target_score,
+                 ul.affinity_weight AS parent_weight, ul.score AS parent_score,
+                 m.title_romaji AS source_title_romaji, m.title_english AS source_title_english,
+                 m.title_native AS source_title_native,
+                 m.format AS source_format, m.type AS source_type
+          FROM media_relations mr
+          JOIN user_list ul ON ul.media_id = mr.source_id
+          JOIN media m ON m.id = mr.source_id
+          WHERE m.type = 'ANIME'
+            AND mr.relation_type IN ('SOURCE','ADAPTATION')
+            AND mr.target_type = 'MANGA'
+            AND ul.status IN ('COMPLETED','REPEATING','CURRENT','PAUSED')
+            AND ul.affinity_weight > 0
+            AND mr.target_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')
+          UNION ALL
+          SELECT mr1.source_id, mr2.target_id, 'ADAPTATION' AS relation_type,
+                 mr2.target_type, mr2.target_format, mr2.target_country, mr2.target_status,
+                 mr2.target_title_romaji, mr2.target_title_english, mr2.target_title_native,
+                 mr2.target_episodes, mr2.target_chapters, mr2.target_volumes, mr2.target_score,
+                 ul.affinity_weight AS parent_weight, ul.score AS parent_score,
+                 m.title_romaji AS source_title_romaji, m.title_english AS source_title_english,
+                 m.title_native AS source_title_native,
+                 m.format AS source_format, m.type AS source_type
+          FROM media_relations mr1
+          JOIN media_relations mr2 ON mr2.source_id = mr1.target_id
+          JOIN user_list ul ON ul.media_id = mr1.source_id
+          JOIN media m ON m.id = mr1.source_id
+          WHERE m.type = 'ANIME'
+            AND mr1.relation_type = 'SOURCE'
+            AND mr1.target_type = 'MANGA'
+            AND mr1.target_format = 'NOVEL'
+            AND mr2.relation_type = 'ADAPTATION'
+            AND mr2.target_type = 'MANGA'
+            AND mr2.target_format = 'MANGA'
+            AND ul.status IN ('COMPLETED','REPEATING','CURRENT','PAUSED')
+            AND ul.affinity_weight > 0
+            AND mr2.target_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')
+        )
+        WHERE 1=1{extra_filters}
+        ORDER BY parent_weight DESC LIMIT ?
         """
+        if target_print_format != "ANY":
+            params.append(target_print_format)
+        if min_user_score:
+            params.append(min_user_score)
+        if source_media_id is not None:
+            params.append(source_media_id)
+        fetch_limit = min(max(limit * 3, limit), 300)
+        params.append(fetch_limit)
     else:  # PRINT_TO_ANIME
-        # My print works whose ADAPTATION is an anime (`print --ADAPTATION--> anime`).
         sql = """
         SELECT mr.*, ul.affinity_weight AS parent_weight, ul.score AS parent_score,
                m.title_romaji AS source_title_romaji, m.title_english AS source_title_english,
@@ -594,27 +652,22 @@ def find_cross_media_adaptations(
         WHERE m.type = 'MANGA'
           AND mr.relation_type = 'ADAPTATION'
           AND mr.target_type = 'ANIME'
-          AND ul.status IN ('COMPLETED','CURRENT','PAUSED')
-          AND mr.target_id NOT IN (SELECT media_id FROM user_list WHERE status = 'COMPLETED')
+          AND ul.status IN ('COMPLETED','REPEATING','CURRENT','PAUSED')
+          AND ul.affinity_weight > 0
+          AND mr.target_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')
         """
+        if source_media_id is not None:
+            sql += " AND mr.source_id = ?"
+            params.append(source_media_id)
+        if min_user_score:
+            sql += " AND ul.score >= ?"
+            params.append(min_user_score)
+        if only_finished_target:
+            sql += " AND mr.target_status = 'FINISHED'"
+        sql += " ORDER BY ul.affinity_weight DESC LIMIT ?"
+        fetch_limit = min(max(limit * 3, limit), 300)
+        params.append(fetch_limit)
 
-    params: list[Any] = []
-    if direction == "ANIME_TO_PRINT" and target_print_format != "ANY":
-        sql += " AND mr.target_format = ?"
-        params.append(target_print_format)
-    if min_user_score:
-        sql += " AND ul.score >= ?"
-        params.append(min_user_score)
-    if only_finished_target:
-        sql += " AND mr.target_status = 'FINISHED'"
-
-    sql += " ORDER BY ul.affinity_weight DESC LIMIT ?"
-    fetch_limit = min(max(limit * 3, limit), 300)
-    params.append(fetch_limit)
-
-    # De-duplicate targets (the same manga/LN is reachable from several anime entries,
-    # e.g. a TV series and its movie both point to the same source) keeping the
-    # highest-affinity source, then cap at the requested limit.
     seen: set[int] = set()
     results: list[dict[str, Any]] = []
     for row in db.execute(sql, params).fetchall():

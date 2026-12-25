@@ -54,12 +54,14 @@ def build_embedding_text(media: dict[str, Any]) -> str:
     title_romaji = media.get("title_romaji") or ""
     title_english = media.get("title_english") or ""
     genres = ", ".join(media.get("genres") or [])
-    top_tags = (media.get("tags") or [])[:8]
+    top_tags = (media.get("tags") or [])[:12]
     tags = ", ".join(top_tags)
+    studios = ", ".join(media.get("studios") or [])
     synopsis = media.get("description") or ""
+    studio_bit = f" | Studios: {studios}" if studios else ""
     return (
         f"{title_romaji} | {title_english} | Genres: {genres} | "
-        f"Tags: {tags} | Synopsis: {synopsis}"
+        f"Tags: {tags}{studio_bit} | Synopsis: {synopsis}"
     )
 
 
@@ -214,21 +216,31 @@ def compute_taste_vector(
             neg_w += weight
         if neg_w > 0.0:
             neg = [x / neg_w for x in neg]
-            pos = [p - negative_scale * n for p, n in zip(pos, neg)]
+            # Scale negative pull proportionally to neg_w/pos_w so a single
+            # drop never overpowers dozens of liked works.
+            effective_scale = min(0.4, negative_scale * (neg_w / pos_w))
+            pos = [p - effective_scale * n for p, n in zip(pos, neg)]
 
     return _normalize(pos)
 
 
-def load_taste_vector(db: sqlite3.Connection) -> list[float] | None:
-    row = db.execute("SELECT value FROM meta WHERE key = 'taste_vector'").fetchone()
-    if not row or not row["value"]:
-        return None
-    try:
-        vec = json.loads(row["value"])
-        if isinstance(vec, list) and vec:
-            return [float(x) for x in vec]
-    except (TypeError, ValueError):
-        return None
+def load_taste_vector(db: sqlite3.Connection, media_type: str | None = None) -> list[float] | None:
+    keys: list[str] = []
+    if media_type == "ANIME":
+        keys.append("taste_vector_anime")
+    elif media_type == "MANGA":
+        keys.append("taste_vector_manga")
+    keys.append("taste_vector")
+    for key in keys:
+        row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        if not row or not row["value"]:
+            continue
+        try:
+            vec = json.loads(row["value"])
+            if isinstance(vec, list) and vec:
+                return [float(x) for x in vec]
+        except (TypeError, ValueError):
+            continue
     return None
 
 
@@ -336,7 +348,7 @@ def mmr_rerank(
                 continue
             relevance = float(cand.get("final_score") or 0.0)
             if not selected or mid not in vectors_by_id:
-                mmr_score = relevance
+                mmr_score = lambda_param * relevance if selected else relevance
             else:
                 vec = vectors_by_id[mid]
                 max_sim = max(

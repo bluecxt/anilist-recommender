@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import time
 from datetime import datetime, timezone
 
@@ -228,15 +229,32 @@ async def _sync(username: str, settings: Settings) -> None:
                 if cand_vectors:
                     embeddings.store_vectors(connection, cand_vectors)
 
+                work_root_of = {
+                    w.media_id: scoring.chain_root(w.media_id, prequel_of, parent_of)
+                    for w in engaged_works
+                }
+                amortized_weights = dict(
+                    scoring.amortize_contributions(
+                        [(w.media_id, w.weight) for w in engaged_works], work_root_of
+                    )
+                )
                 taste_vec = embeddings.compute_taste_vector(
                     [
-                        (vector_by_id[w.media_id], w.weight)
+                        (vector_by_id[w.media_id], amortized_weights.get(w.media_id, w.weight))
                         for w in engaged_works
                         if w.media_id in vector_by_id
                     ]
                 )
                 if taste_vec is not None:
                     db_module.write_meta(connection, "taste_vector", json.dumps(taste_vec))
+                for mtype, meta_key in (("ANIME", "taste_vector_anime"), ("MANGA", "taste_vector_manga")):
+                    mworks = [w for w in engaged_works if w.media.get("type") == mtype and w.media_id in vector_by_id]
+                    if len(mworks) >= 3:
+                        mvec = embeddings.compute_taste_vector(
+                            [(vector_by_id[w.media_id], amortized_weights.get(w.media_id, w.weight)) for w in mworks]
+                        )
+                        if mvec is not None:
+                            db_module.write_meta(connection, meta_key, json.dumps(mvec))
 
                 db_module.save_embedding_cache(connection, settings.embedding_model, new_entries)
                 db_module.prune_embedding_cache(connection, settings.embedding_model, set(ids))
@@ -253,9 +271,9 @@ async def _sync(username: str, settings: Settings) -> None:
 
     profile = scoring.build_taste_profile(username, works, stats)
     settings.taste_profile_path.parent.mkdir(parents=True, exist_ok=True)
-    settings.taste_profile_path.write_text(
-        json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    tmp_path = settings.taste_profile_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, settings.taste_profile_path)
 
     console.print(
         f"[green]Done.[/green] {len(works)} works, {len(candidates)} candidates, "
@@ -364,8 +382,18 @@ def profile() -> None:
         def _diversify(pool: list[dict]) -> list[dict]:
             if not pool:
                 return []
-            max_g = max(float(c["graph_score"] or 0.0) for c in pool) or 1.0
-            scored = [{**c, "final_score": float(c["graph_score"] or 0.0) / max_g} for c in pool]
+            g_vals = [float(c["graph_score"] or 0.0) for c in pool]
+            lo, hi = min(g_vals), max(g_vals)
+            spread = hi - lo
+            scored = [
+                {
+                    **c,
+                    "final_score": (float(c["graph_score"] or 0.0) - lo) / spread
+                    if spread > 1e-9
+                    else 0.5,
+                }
+                for c in pool
+            ]
             return embeddings.mmr_rerank(
                 scored, vectors_by_id, root_of, limit=10, lambda_param=0.72, max_per_franchise=1
             )
@@ -442,14 +470,19 @@ def triage(
         rows = db_module.planning_candidates(
             connection, None if media_type == "ALL" else media_type
         )
-        taste_vec = embeddings.load_taste_vector(connection)
-        taste_sims = (
-            embeddings.vector_similarities(
-                connection, taste_vec, [int(r["media_id"]) for r in rows]
-            )
-            if taste_vec and rows
-            else {}
-        )
+        taste_sims: dict[int, float] = {}
+        if rows:
+            for mtype in (("ANIME", "MANGA") if media_type == "ALL" else (media_type,)):
+                mrows = [r for r in rows if r["type"] == mtype]
+                if not mrows:
+                    continue
+                tvec = embeddings.load_taste_vector(connection, media_type=mtype)
+                if tvec:
+                    taste_sims.update(
+                        embeddings.cosine_similarities_for_ids(
+                            connection, tvec, [int(r["media_id"]) for r in mrows], settings.embedding_model
+                        )
+                    )
     finally:
         connection.close()
 
@@ -460,6 +493,10 @@ def triage(
     ranked = agent.rank_candidates(
         rows, {}, False, settings, taste_similarities=taste_sims or None
     )
+    scores = [float(item["final_score"]) for item in ranked]
+    sorted_scores = sorted(scores)
+    top_cut = sorted_scores[int(len(sorted_scores) * 0.8)] if len(sorted_scores) >= 5 else 0.70
+
     start_now: list[dict] = []
     keep: list[dict] = []
     drop_candidates: list[dict] = []
@@ -469,7 +506,7 @@ def triage(
         positives = item.get("positive_sources") or []
         if gs < 0 or (warnings and not positives):
             drop_candidates.append(item)
-        elif gs >= 5.0 or (item.get("taste_similarity") or 0.0) >= 0.80:
+        elif float(item["final_score"]) >= top_cut and (gs > 0 or bool(taste_sims)):
             start_now.append(item)
         else:
             keep.append(item)

@@ -367,21 +367,52 @@ def rank_candidates(
     # distribution (2-3 mega-hits dwarf 95% of candidates near 0). Rank spreads the
     # filtered set uniformly over [0, 1] so the graph weight stays meaningful.
     n = len(scores)
-    order = sorted(range(n), key=lambda i: scores[i])
     rank_norm = [0.0] * n
     if n > 1:
-        for rank, idx in enumerate(order):
-            rank_norm[idx] = rank / (n - 1)
+        # Average ranks for tied GraphScore values so identical scores (e.g.
+        # dozens of PLANNING entries with graph_score == 0.0) get identical norm.
+        order = sorted(range(n), key=lambda i: scores[i])
+        i = 0
+        while i < n:
+            j = i
+            while j + 1 < n and scores[order[j + 1]] == scores[order[i]]:
+                j += 1
+            avg_rank = (i + j) / 2.0
+            norm_val = avg_rank / (n - 1)
+            for k in range(i, j + 1):
+                rank_norm[order[k]] = norm_val
+            i = j + 1
     else:
         rank_norm[0] = 1.0 if scores[0] > 0 else 0.0
 
+    def _normalize_sims(raw_map: dict[int, float] | None) -> dict[int, float]:
+        if not raw_map:
+            return {}
+        vals = [raw_map.get(r["media_id"], 0.0) for r in rows if r["media_id"] in raw_map]
+        if not vals:
+            return {}
+        lo = min(vals)
+        hi = max(vals)
+        # Floor the spread so pure noise isn't amplified to [0, 1], while E5's
+        # narrow ~0.12 cosine cone still exercises its full nominal weight.
+        spread = max(hi - lo, 0.08)
+        return {
+            r["media_id"]: max(0.0, min(1.0, (raw_map[r["media_id"]] - lo) / spread))
+            for r in rows
+            if r["media_id"] in raw_map
+        }
+
+    sim_norm_map = _normalize_sims(similarities) if has_query else {}
     has_taste = bool(taste_similarities) and not has_query
+    taste_norm_map = _normalize_sims(taste_similarities) if has_taste else {}
     now = time.time()
     ranked: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
         graph_norm = rank_norm[index]
         similarity = similarities.get(row["media_id"], 0.0)
+        sim_norm = sim_norm_map.get(row["media_id"], 0.0)
         taste_sim = taste_similarities.get(row["media_id"], 0.0) if taste_similarities else 0.0
+        taste_norm = taste_norm_map.get(row["media_id"], 0.0)
         planning = row["planning_bonus"] or 0.0
         decay = 1.0
         if planning > 0:
@@ -390,12 +421,20 @@ def rank_candidates(
                 age_years = max(0.0, (now - float(updated)) / 31_536_000)
                 decay = 0.5 ** (age_years / 2.0)  # half-life: 2 years on the shelf
                 planning = planning * decay
-        average = row.get("average_score") or 0
-        quality = min(1.0, float(average) / 75.0) if average else 0.5
+        average = float(row.get("average_score") or 0.0)
+        popularity = float(row.get("popularity") or 0.0)
+        if average > 0.0 and popularity > 0.0:
+            # Bayesian smoothing toward 68/100 (m=500) so obscure 1-vote 95s don't
+            # beat well-established 88s, while keeping 75–90 meaningful.
+            quality = ((popularity * average) + (500.0 * 68.0)) / (popularity + 500.0) / 100.0
+        elif average > 0.0:
+            quality = min(1.0, average / 85.0)
+        else:
+            quality = 0.5
         if has_query:
-            final = graph_norm * 0.45 + similarity * 0.30 + planning * 0.10 + quality * 0.15
+            final = graph_norm * 0.45 + sim_norm * 0.30 + planning * 0.10 + quality * 0.15
         elif has_taste:
-            final = graph_norm * 0.55 + taste_sim * 0.20 + planning * 0.10 + quality * 0.15
+            final = graph_norm * 0.55 + taste_norm * 0.20 + planning * 0.10 + quality * 0.15
         else:
             final = graph_norm * 0.75 + quality * 0.15 + planning * 0.10
         ranked.append(
@@ -1080,7 +1119,7 @@ def _render_search(
         meta = " · ".join(b for b in (item.get("format"), item["length"]) if b)
         if has_query and item.get("semantic_similarity") is not None:
             sim = item["semantic_similarity"]
-            meta += f" · {i18n.t(lang, 'sim')} {_heat(sim, 0.0, 1.0, f'{sim:.2f}')}"
+            meta += f" · {i18n.t(lang, 'sim')} {_heat(sim, 0.70, 0.90, f'{sim:.2f}')}"
         score = item["final_score"]
         score_text = _heat(score, 0.0, 1.0, f"{score:.2f}")
         badge = ""

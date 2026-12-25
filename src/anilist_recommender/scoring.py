@@ -35,7 +35,7 @@ def compute_progress_ratio(
         return 1.0
     progress = progress or 0
     if media.get("type") == "ANIME":
-        total = media.get("episodes")
+        total = media.get("episodes") or 12
         consumed = progress
     else:
         # MANGA / NOVEL: chapters, else volumes, else a 20-chapter engagement estimate.
@@ -68,7 +68,7 @@ def compute_affinity(
     if status == "COMPLETED":
         if score > 0:
             weight = clamp(z * 1.2, -1.5, 2.5)
-            if abs(z) <= 0.05:
+            if 0.0 <= z <= 0.05:
                 weight = max(weight, 0.25)
         else:
             weight = 0.5
@@ -128,11 +128,13 @@ def build_works(
     stats: dict[str, dict[str, float]],
 ) -> list[Work]:
     works: list[Work] = []
+    seen_ids: set[int] = set()
     for entry in entries:
         media = normalize_media(entry.get("media") or {})
         media_id = media["id"]
-        if media_id is None:
+        if media_id is None or media_id in seen_ids:
             continue
+        seen_ids.add(media_id)
         status = entry.get("status") or ""
         score = float(entry.get("score") or 0.0)
         progress = int(entry.get("progress") or 0)
@@ -210,12 +212,17 @@ def chain_root(
     oldest entry. A ``parent`` link is only used when no prequel link exists.
     """
     current = media_id
-    seen: set[int] = set()
+    seen: list[int] = []
+    seen_pos: dict[int, int] = {}
     for _ in range(limit):
         nxt = prequel_of.get(current) or parent_of.get(current)
-        if nxt is None or nxt in seen:
+        if nxt is None:
             return current
-        seen.add(current)
+        if nxt in seen_pos:
+            cycle = seen[seen_pos[nxt] :] + [current]
+            return min(cycle)
+        seen_pos[current] = len(seen)
+        seen.append(current)
         current = nxt
     return current
 
@@ -275,6 +282,8 @@ def compute_graph_scores(
     discovered_media: dict[int, dict[str, Any]] = {}
 
     for source_id, rating, raw_target in rec_edges:
+        if rating is None or rating <= 0:
+            continue
         target = normalize_media(raw_target or {})
         target_id = target["id"]
         if target_id is None:
@@ -293,7 +302,13 @@ def compute_graph_scores(
 
     for did, media in discovered_media.items():
         if did in candidates:
-            candidates[did].media = media
+            # Preserve richer fields (studios, popularity, duration) from user_list.
+            existing = candidates[did].media
+            merged = dict(media)
+            for key in ("studios", "popularity", "duration", "synonyms", "description"):
+                if not merged.get(key) and existing.get(key):
+                    merged[key] = existing[key]
+            candidates[did].media = merged
         else:
             candidates[did] = Candidate(media_id=did, media=media)
 
@@ -407,55 +422,86 @@ def apply_prequel_gatekeeping(
 ) -> list[Candidate]:
     """Remove discovered sequels whose prequel/parent is not completed.
 
-    Their GraphScore (+ sources/warnings) is transferred onto the franchise
-    root, resolved **multi-hop** through the prequel/parent chain (a discovered
-    Season 4 can walk S4 → S3 → S2 → S1): the transfer lands on the DEEPEST
-    candidate ancestor (root-first) so the score never vanishes into a
-    non-candidate. Nodes already gated are skipped as targets — their score
-    moves up anyway, so nothing is double-counted.
+    Their GraphScore (+ deduplicated sources/warnings) is transferred onto the
+    deepest candidate ancestor resolved **multi-hop** through the mixed
+    prequel/parent chain (``prequel_of`` preferred, then ``parent_of``). Sources
+    already present on the target are NOT double-counted in ``graph_score`` or
+    duplicated in ``positive_sources`` / ``negative_warnings``.
     """
-    completed = {w.media_id for w in works if w.status == "COMPLETED"}
+    completed = {w.media_id for w in works if w.status in ("COMPLETED", "REPEATING")}
     cand_by_id = {c.media_id: c for c in candidates}
     gated: set[int] = set()
+
+    def _merge_sources(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        by_id: dict[int, dict[str, Any]] = {}
+        order: list[int] = []
+        for src in existing + incoming:
+            sid = src.get("media_id")
+            if sid is None:
+                continue
+            sid = int(sid)
+            if sid not in by_id:
+                by_id[sid] = src
+                order.append(sid)
+            elif int(src.get("rating") or 0) > int(by_id[sid].get("rating") or 0):
+                by_id[sid] = src
+        return [by_id[sid] for sid in order]
 
     for candidate in candidates:
         if candidate.source_pool != "DISCOVERY":
             continue  # never gate my own planning list
-        links: dict[int, int] | None = None
         prequel = prequel_of.get(candidate.media_id)
         parent = parent_of.get(candidate.media_id)
         if prequel is not None and prequel not in completed:
-            links = prequel_of
+            start_node = prequel
         elif parent is not None and parent not in completed:
-            links = parent_of
-        if links is None:
+            start_node = parent
+        else:
             continue
 
-        # Walk the chain upward: [direct ancestor, …, root].
+        # Walk the mixed chain upward: [direct ancestor, …, root].
         chain: list[int] = []
         seen: set[int] = set()
-        current = links.get(candidate.media_id)
+        current: int | None = start_node
         while current is not None and current not in seen:
             seen.add(current)
             chain.append(current)
-            current = links.get(current)
+            current = prequel_of.get(current) or parent_of.get(current)
 
         target = None
         for node in reversed(chain):  # root-first (deepest candidate ancestor)
             if node not in gated and node in cand_by_id:
                 target = cand_by_id[node]
                 break
-        if target is None:
-            for node in chain:  # nearest candidate ancestor
-                if node not in gated and node in cand_by_id:
-                    target = cand_by_id[node]
-                    break
 
         gated.add(candidate.media_id)
         if target is not None:
-            target.graph_score += candidate.graph_score
-            target.positive_sources.extend(candidate.positive_sources)
-            target.negative_warnings.extend(candidate.negative_warnings)
+            existing_pos_ids = {
+                int(s["media_id"]) for s in target.positive_sources if s.get("media_id") is not None
+            }
+            existing_neg_ids = {
+                int(s["media_id"]) for s in target.negative_warnings if s.get("media_id") is not None
+            }
+            existing_all_ids = existing_pos_ids | existing_neg_ids
+            all_incoming = candidate.positive_sources + candidate.negative_warnings
+            if all_incoming:
+                novel_score = 0.0
+                for src in all_incoming:
+                    sid = src.get("media_id")
+                    if sid is None or int(sid) in existing_all_ids:
+                        continue
+                    weight = float(src.get("weight") or 0.0)
+                    rating = float(src.get("rating") or 0.0)
+                    novel_score += weight * math.log1p(max(0.0, rating))
+                target.graph_score += novel_score
+            else:
+                target.graph_score += candidate.graph_score
+            target.positive_sources = _merge_sources(
+                target.positive_sources, candidate.positive_sources
+            )
+            target.negative_warnings = _merge_sources(
+                target.negative_warnings, candidate.negative_warnings
+            )
 
     return [c for c in candidates if c.media_id not in gated]
 
@@ -489,13 +535,16 @@ def compute_franchise_stats(
     """
     groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
     roots: dict[int, int] = {}
+    seen_ids: set[int] = set()
     for media in media_items:
         mid = media.get("id")
         if mid is None:
             continue
         root = chain_root(mid, prequel_of, parent_of)
         roots[mid] = root
-        groups[root].append(media)
+        if mid not in seen_ids:
+            seen_ids.add(mid)
+            groups[root].append(media)
 
     total_by_root: dict[int, int] = {}
     for root, items in groups.items():
@@ -540,6 +589,8 @@ def build_taste_profile(
     genre_count: dict[str, int] = defaultdict(int)
     tag_score: dict[str, float] = defaultdict(float)
     tag_count: dict[str, int] = defaultdict(int)
+    studio_score: dict[str, float] = defaultdict(float)
+    studio_count: dict[str, int] = defaultdict(int)
     engaged_tag_count: dict[str, int] = defaultdict(int)
     anti_tag_count: dict[str, int] = defaultdict(int)
     total_engaged = 0
@@ -553,10 +604,11 @@ def build_taste_profile(
         media = work.media
         if work.is_favourite:
             favourites.append({"romaji": media.get("title_romaji"), "english": media.get("title_english")})
-        if work.status != "PLANNING":
-            total_engaged += 1
-            for tag in media.get("tags") or []:
-                engaged_tag_count[tag] += 1
+        if work.status == "PLANNING":
+            continue
+        total_engaged += 1
+        for tag in media.get("tags") or []:
+            engaged_tag_count[tag] += 1
         if work.weight > 0:
             for genre in media.get("genres") or []:
                 genre_score[genre] += work.weight
@@ -564,6 +616,9 @@ def build_taste_profile(
             for tag in media.get("tags") or []:
                 tag_score[tag] += work.weight
                 tag_count[tag] += 1
+            for studio in media.get("studios") or []:
+                studio_score[studio] += work.weight
+                studio_count[studio] += 1
         if work.status == "DROPPED" or work.weight < 0:
             total_anti += 1
             for tag in media.get("tags") or []:
@@ -605,6 +660,7 @@ def build_taste_profile(
         "stats": stats,
         "top_genres": top(genre_score, genre_count, 15),
         "top_tags": top(tag_score, tag_count, 15),
+        "top_studios": top(studio_score, studio_count, 10),
         "anti_tags": anti_tags,
         "preferred_length": {
             "anime_avg_episodes": round(_mean(anime_lengths), 1),
