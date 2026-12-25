@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from typing import Any, Sequence
 
 import sqlite_vec
@@ -127,6 +128,14 @@ CREATE TABLE IF NOT EXISTS embedding_cache (
 )
 """
 
+CREATE_RELATIONS_CACHE = """
+CREATE TABLE IF NOT EXISTS relations_cache (
+  media_id INTEGER PRIMARY KEY,
+  fetched_at INTEGER NOT NULL,
+  edges_json TEXT NOT NULL
+)
+"""
+
 
 def connect(path: Any) -> sqlite3.Connection:
     db_path = str(path)
@@ -159,6 +168,7 @@ def reset_schema(db: sqlite3.Connection, embedding_dim: int) -> None:
         f"embedding FLOAT[{embedding_dim}] distance_metric=cosine)"
     )
     db.execute(CREATE_EMBEDDING_CACHE)
+    db.execute(CREATE_RELATIONS_CACHE)
 
 
 _MEDIA_COLUMNS = (
@@ -338,6 +348,59 @@ def prune_embedding_cache(db: sqlite3.Connection, model: str, keep_ids: set[int]
     )
 
 
+# --- Persistent relations cache ---------------------------------------------------------
+
+
+def load_relations_cache(
+    db: sqlite3.Connection,
+    media_ids: list[int],
+    max_age_seconds: int = 21 * 86_400,
+) -> dict[int, list[tuple[int, str, dict[str, Any]]]]:
+    """Return cached relation edges for fresh ``media_ids``."""
+    unique_ids = sorted({int(mid) for mid in media_ids})
+    if not unique_ids:
+        return {}
+    db.execute(CREATE_RELATIONS_CACHE)
+    cutoff = int(time.time()) - max_age_seconds
+    placeholders = ",".join("?" * len(unique_ids))
+    rows = db.execute(
+        f"SELECT media_id, edges_json FROM relations_cache "
+        f"WHERE media_id IN ({placeholders}) AND fetched_at >= ?",
+        [*unique_ids, cutoff],
+    ).fetchall()
+    out: dict[int, list[tuple[int, str, dict[str, Any]]]] = {}
+    for row in rows:
+        try:
+            raw_edges = json.loads(row["edges_json"])
+            if isinstance(raw_edges, list):
+                mid = int(row["media_id"])
+                out[mid] = [
+                    (mid, str(rel_type), node)
+                    for rel_type, node in raw_edges
+                    if isinstance(node, dict)
+                ]
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def save_relations_cache(
+    db: sqlite3.Connection,
+    edges_by_source: dict[int, list[tuple[str, dict[str, Any]]]],
+) -> None:
+    if not edges_by_source:
+        return
+    db.execute(CREATE_RELATIONS_CACHE)
+    now = int(time.time())
+    db.executemany(
+        "INSERT OR REPLACE INTO relations_cache (media_id, fetched_at, edges_json) VALUES (?,?,?)",
+        [
+            (int(mid), now, json.dumps(items, ensure_ascii=False))
+            for mid, items in edges_by_source.items()
+        ],
+    )
+
+
 _CANDIDATE_SELECT = """
 SELECT
   c.media_id,
@@ -437,10 +500,10 @@ def search_new_recommendations(
         conditions.append(f"({length_expr} IS NULL OR {length_expr} >= ?)")
         params.append(min_length)
     if max_length is not None:
-        conditions.append(f"({length_expr} IS NULL OR {length_expr} <= ?)")
+        conditions.append(f"({length_expr} IS NOT NULL AND {length_expr} <= ?)")
         params.append(max_length)
     if max_volumes is not None:
-        conditions.append("(m.volumes IS NULL OR m.volumes <= ?)")
+        conditions.append("(m.volumes IS NOT NULL AND m.volumes <= ?)")
         params.append(max_volumes)
     if only_finished:
         conditions.append("m.status = 'FINISHED'")
@@ -461,18 +524,40 @@ def search_new_recommendations(
     required_terms = [t.strip().lower() for t in (required or []) if t.strip()]
     excluded_terms = [t.strip().lower() for t in (excluded or []) if t.strip()]
 
+    def _matches_term(term: str, haystack: set[str]) -> bool:
+        if len(term) <= 4:
+            pat = r"(?<!\w)" + re.escape(term) + r"(?!\w)"
+            return any(re.search(pat, item) is not None for item in haystack)
+        return any(term in item for item in haystack)
+
     def _matches_any(terms: list[str], haystack: set[str]) -> bool:
-        return any(term in item for term in terms for item in haystack)
+        return any(_matches_term(term, haystack) for term in terms)
+
+    def _matches_all(terms: list[str], haystack: set[str]) -> bool:
+        return all(_matches_term(term, haystack) for term in terms)
 
     results: list[dict[str, Any]] = []
-    for row in rows:
-        candidate = _row_to_candidate(row)
-        haystack = {g.lower() for g in candidate["genres"]} | {t.lower() for t in candidate["tags"]}
-        if required_terms and not _matches_any(required_terms, haystack):
-            continue
-        if excluded_terms and _matches_any(excluded_terms, haystack):
-            continue
-        results.append(candidate)
+    if required_terms:
+        # Prefer candidates matching ALL required terms first, then relax to ANY.
+        all_hits: list[dict[str, Any]] = []
+        any_hits: list[dict[str, Any]] = []
+        for row in rows:
+            candidate = _row_to_candidate(row)
+            haystack = {g.lower() for g in candidate["genres"]} | {t.lower() for t in candidate["tags"]}
+            if excluded_terms and _matches_any(excluded_terms, haystack):
+                continue
+            if _matches_all(required_terms, haystack):
+                all_hits.append(candidate)
+            elif _matches_any(required_terms, haystack):
+                any_hits.append(candidate)
+        results = all_hits + any_hits
+    else:
+        for row in rows:
+            candidate = _row_to_candidate(row)
+            haystack = {g.lower() for g in candidate["genres"]} | {t.lower() for t in candidate["tags"]}
+            if excluded_terms and _matches_any(excluded_terms, haystack):
+                continue
+            results.append(candidate)
 
     # Safety net: the LLM often invents a non-canonical tag (e.g. "Mind Games" instead
     # of AniList's "Psychological"), which would otherwise return an empty list. Drop the
@@ -808,14 +893,6 @@ def resolve_media_by_alias(db: sqlite3.Connection, query: str) -> dict[str, Any]
 def get_candidate(db: sqlite3.Connection, media_id: int) -> dict[str, Any] | None:
     rows = db.execute(_CANDIDATE_SELECT + " WHERE c.media_id = ?", (media_id,)).fetchall()
     return _row_to_candidate(rows[0]) if rows else None
-
-
-def completed_or_dropped_ids(db: sqlite3.Connection) -> set[int]:
-    """Media the user already finished or abandoned — never recommend these."""
-    rows = db.execute(
-        "SELECT media_id FROM user_list WHERE status IN ('COMPLETED','DROPPED')"
-    ).fetchall()
-    return {int(row["media_id"]) for row in rows}
 
 
 def excluded_from_discovery_ids(db: sqlite3.Connection) -> set[int]:

@@ -71,7 +71,7 @@ _STRINGS = {
         "vol": "vol",
         "season": "saison {n}",
         "total_eps": "total {n} eps",
-        "unknown_len": "? length",
+        "unknown_len": "? durée",
         "dropped": "abandonné",
         "paused": "en pause",
         "rated": "noté {score}/100",

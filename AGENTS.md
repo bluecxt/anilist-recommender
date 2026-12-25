@@ -28,9 +28,10 @@ Common commands:
 ```bash
 uv run anilist-rec config      # resolved settings + config path
 uv run anilist-rec sync        # pull AniList profile + graph + embeddings
-uv run anilist-rec profile     # taste profile
+uv run anilist-rec profile     # taste profile (+ MMR-diversified Top 10)
+uv run anilist-rec triage      # triage PLANNING into Start / Keep / Drop?
 uv run anilist-rec ask "..."   # one-shot recommendation
-uv run anilist-rec chat        # interactive session
+uv run anilist-rec chat        # interactive session (tracks seen_ids)
 uv run anilist-rec explain ... # deterministic scoring breakdown, no LLM
 uv run anilist-rec sequels     # unseen franchise entries
 ```
@@ -70,16 +71,27 @@ src/anilist_recommender/
   It must never leave a half-written DB on failure.
 - **Embeddings** always run on **CPU** (`device="cpu"`) so the LLM keeps all VRAM.
   The model is a module-level singleton.
-- **Scoring**: `GraphScore` is normalized + symmetrically amortized per franchise
-  (`1/sqrt(rank)`), with planning decay and a quality factor. Final weights:
+- **Scoring**: `GraphScore` is normalized (average-rank for ties) + symmetrically
+  amortized per franchise (`1/sqrt(rank)`), with planning decay, Bayesian quality
+  factor, and intra-pool normalized vector similarity. Final weights:
   - with semantic query: `0.45 graph / 0.30 similarity / 0.10 planning / 0.15 quality`
-  - without query: `0.75 graph / 0.15 quality / 0.10 planning`
+  - without query, with `taste_vec`: `0.55 graph / 0.20 taste / 0.10 planning / 0.15 quality`
+  - without either: `0.75 graph / 0.15 quality / 0.10 planning`
+  - Results are diversified with pure-Python `mmr_rerank` (cap 1 entry per franchise root).
+- **`taste_vec` & `relations_cache`**: `sync` embeds both candidates and engaged
+  list works (reusing `embedding_cache`), computes franchise-amortized global +
+  per-medium (`ANIME` / `MANGA`) taste centroids in `meta`, and caches fetched
+  relation edges in `relations_cache` (21-day TTL) across syncs.
+- **Discovery exclusions**: all non-`PLANNING` statuses (`CURRENT`, `PAUSED`,
+  `REPEATING`, `COMPLETED`, `DROPPED`) are excluded from discovery candidates,
+  `sequels`, and `cross-media` targets.
 - **Agent**: uses the official `openai` SDK pointed at a local OpenAI-compatible
-  endpoint. Three tools (`search_new_recommendations`,
-  `find_unseen_franchise_entries`, `find_cross_media_adaptations`), max 8 tool
-  rounds. Titles/formats/ratings are always rendered by code, never invented by
-  the model. A second annotated pass produces the "why" sentence (JSON, with
-  fallbacks). `explain` replays the deterministic score without any LLM.
+  endpoint (lazy-imported so non-LLM CLI commands start fast). Three tools
+  (`search_new_recommendations`, `find_unseen_franchise_entries`,
+  `find_cross_media_adaptations`). Titles/formats/ratings are always rendered by
+  code, never invented by the model. A second annotated pass produces the "why"
+  sentence (JSON, with fallbacks). `explain` replays the deterministic score
+  without any LLM.
 
 ## AniList API constraints (measured — do not regress)
 
@@ -135,10 +147,11 @@ src/anilist_recommender/
 
 ## Testing & validation
 
-- There is **no test suite** in `tests/` yet. Validate changes with:
-  - `python3 -m py_compile src/anilist_recommender/*.py`
+- Unit tests live in `tests/` (stdlib `unittest`, no extra deps required):
+  - `python3 -m unittest discover -s tests -v` (also wired into `flake.nix` `checkPhase`)
+  - `python3 -m py_compile src/anilist_recommender/*.py tests/*.py`
   - `uv run anilist-rec config` (settings resolution)
-  - `nix build .#default` (package builds; remember `git add` first)
+  - `nix build .#default` (package builds + runs tests; remember `git add` first)
   - targeted live smoke tests against the configured LLM endpoint (`/v1/models`,
     a logprobs request, a `json_object` request, and a `tools` request) when LLM
     behavior is touched.

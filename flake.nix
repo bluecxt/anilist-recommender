@@ -30,13 +30,20 @@
 
             dependencies = with pythonPackages; [
               httpx
-              pydantic
               openai
               typer
               rich
               sqlite-vec
               sentence-transformers
             ];
+
+            doCheck = true;
+            checkPhase = ''
+              runHook preCheck
+              python3 -m unittest discover -s tests -v
+              runHook postCheck
+            '';
+            pythonImportsCheck = [ "anilist_recommender" ];
 
             meta = {
               description = "Local AniList anime/manga recommender (local LLM + sqlite-vec)";
@@ -67,6 +74,7 @@
               uv          # Python package manager (resolves & installs the venv)
               sqlite      # sqlite3 CLI for inspecting data/anilist_local.db
               python313   # interpreter used by uv to build the .venv
+              ruff        # linter/formatter matching pyproject.toml
               curl        # handy for smoke-testing the LLM endpoint
             ];
 

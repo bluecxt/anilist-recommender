@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from datetime import datetime, timezone
 
@@ -63,12 +64,93 @@ async def _sync(username: str, settings: Settings) -> None:
         stats = gc.user_statistics(user)
 
         works = scoring.build_works(entries, fav_ids, stats)
+        works_by_id = {w.media_id: w for w in works}
 
-        # --- 1. collaborative graph (top-N sources by |weight|)
+        # Open DB briefly to reuse fresh `relations_cache` entries (greatly cuts
+        # AniList API calls on incremental syncs).
+        cached_relations: dict[int, list[tuple[int, str, dict]]] = {}
+        if settings.db_path.exists():
+            cache_conn = db_module.connect(settings.db_path)
+            try:
+                all_engaged = [w.media_id for w in works if w.status != "PLANNING"]
+                cached_relations = db_module.load_relations_cache(cache_conn, all_engaged)
+            except Exception:
+                cached_relations = {}
+            finally:
+                cache_conn.close()
+
+        async def _fetch_relations_with_cache(
+            ids_to_get: list[int], label: str
+        ) -> tuple[list[tuple[int, str, dict]], dict[int, list[tuple[str, dict]]]]:
+            edges_out: list[tuple[int, str, dict]] = []
+            missing: list[int] = []
+            for mid in ids_to_get:
+                hit = cached_relations.get(mid)
+                if hit is not None:
+                    edges_out.extend(hit)
+                else:
+                    missing.append(mid)
+            newly_fetched: dict[int, list[tuple[str, dict]]] = {}
+            if missing:
+                console.print(
+                    f"[cyan]Fetching {label} relations for {len(missing)} works "
+                    f"({len(ids_to_get) - len(missing)} cached)…[/cyan]"
+                )
+                chunk_size = 32
+                with Progress(
+                    SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+                    BarColumn(), TextColumn("{task.completed}/{task.total}"), TimeElapsedColumn(),
+                ) as progress:
+                    task = progress.add_task(f"Relations ({label})", total=len(missing))
+                    for start in range(0, len(missing), chunk_size):
+                        chunk = missing[start : start + chunk_size]
+                        chunk_edges: list[tuple[int, str, dict]] = []
+                        try:
+                            chunk_edges = await client.fetch_relations_chunk(chunk)
+                        except gc.AniListError as exc:
+                            logger.info("relations chunk failed (%s) — retrying one-by-one", exc)
+                            for media_id in chunk:
+                                try:
+                                    chunk_edges.extend(await client.fetch_relations_chunk([media_id]))
+                                except gc.AniListError as exc2:
+                                    logger.info("relations for #%s failed: %s", media_id, exc2)
+                        edges_out.extend(chunk_edges)
+                        for mid in chunk:
+                            newly_fetched.setdefault(mid, [])
+                        for src_id, rel_type, node in chunk_edges:
+                            newly_fetched.setdefault(int(src_id), []).append((rel_type, node))
+                        progress.advance(task, len(chunk))
+            return edges_out, newly_fetched
+
+        # --- 1. franchise relations for engaged works FIRST so we can diversify
+        # the collaborative graph budget across franchise roots.
+        engaged_ids = [w.media_id for w in works if w.status != "PLANNING"]
+        relation_edges, newly_fetched_rel = await _fetch_relations_with_cache(engaged_ids, "engaged")
+        prequel_of_eng, parent_of_eng, _ = scoring.build_relation_maps(relation_edges)
+
+        # --- 2. collaborative graph (diversified top-N sources: <=2 per franchise
+        # root, <=20% negative sources so drops never starve positive discovery)
         sources = [w for w in works if w.status != "PLANNING"]
-        ordered_sources = sorted(sources, key=lambda w: -abs(w.weight))[: settings.max_graph_sources]
+        max_sources = settings.max_graph_sources
+        max_neg = max(2, int(max_sources * 0.2))
+        ordered_sources: list[scoring.Work] = []
+        root_counts: dict[int, int] = {}
+        neg_count = 0
+        for src in sorted(sources, key=lambda w: -abs(w.weight)):
+            if len(ordered_sources) >= max_sources:
+                break
+            root = scoring.chain_root(src.media_id, prequel_of_eng, parent_of_eng)
+            if root_counts.get(root, 0) >= 2:
+                continue
+            if src.weight < 0 and neg_count >= max_neg:
+                continue
+            ordered_sources.append(src)
+            root_counts[root] = root_counts.get(root, 0) + 1
+            if src.weight < 0:
+                neg_count += 1
+
         console.print(
-            f"[cyan]Scored {len(works)} entries; pulling graph from {len(ordered_sources)} sources…[/cyan]"
+            f"[cyan]Scored {len(works)} entries; pulling graph from {len(ordered_sources)} diversified sources…[/cyan]"
         )
         rec_edges: list[tuple[int, int, dict]] = []
         with Progress(
@@ -76,8 +158,6 @@ async def _sync(username: str, settings: Settings) -> None:
             BarColumn(), TextColumn("{task.completed}/{task.total}"), TimeElapsedColumn(),
         ) as progress:
             task = progress.add_task("Collaborative graph", total=len(ordered_sources))
-            # Measured against AniList's 500 complexity cap: 12 sources × 15 recs
-            # passes (the aliased Media(id:) query has no Page 50-cap, unlike relations).
             batch_size = 12
             for start in range(0, len(ordered_sources), batch_size):
                 chunk = ordered_sources[start : start + batch_size]
@@ -99,10 +179,7 @@ async def _sync(username: str, settings: Settings) -> None:
                                 rec_edges.append((source.media_id, int(rating), target))
                 progress.advance(task, len(chunk))
 
-        # --- 2. franchise relations for engaged works + discovery candidates
-        # Fetching discovery relations closes gaps where a sequel/special has no
-        # link coming from an engaged work (e.g. a multi-hop final special).
-        engaged_ids = [w.media_id for w in works if w.status != "PLANNING"]
+        # --- 3. franchise relations for discovery candidates (closes orphan sequels)
         engaged_set = set(engaged_ids)
         discovery_ids = sorted(
             {
@@ -111,34 +188,18 @@ async def _sync(username: str, settings: Settings) -> None:
                 if target and target.get("id") is not None and int(target["id"]) not in engaged_set
             }
         )
-        relation_ids = engaged_ids + discovery_ids
-        console.print(
-            f"[cyan]Fetching franchise relations for {len(engaged_ids)} engaged + "
-            f"{len(discovery_ids)} discovery works…[/cyan]"
-        )
-        relation_edges: list[tuple[int, str, dict]] = []
-        # Two caps govern this chunk: AniList's `Page` silently truncates past 50
-        # media (no error → the one-by-one fallback can't catch it), and the 500
-        # complexity cap. Measured worst-case: 32 heavily-connected works = 311
-        # edges (OK), 50 works = 407 edges (OK). 32 keeps a safe margin under both.
-        chunk_size = 32
-        with Progress(
-            SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
-            BarColumn(), TextColumn("{task.completed}/{task.total}"), TimeElapsedColumn(),
-        ) as progress:
-            task = progress.add_task("Franchise relations", total=len(relation_ids))
-            for start in range(0, len(relation_ids), chunk_size):
-                chunk = relation_ids[start : start + chunk_size]
+        if discovery_ids:
+            if settings.db_path.exists():
+                cache_conn = db_module.connect(settings.db_path)
                 try:
-                    relation_edges.extend(await client.fetch_relations_chunk(chunk))
-                except gc.AniListError as exc:
-                    logger.info("relations chunk failed (%s) — retrying one-by-one", exc)
-                    for media_id in chunk:
-                        try:
-                            relation_edges.extend(await client.fetch_relations_chunk([media_id]))
-                        except gc.AniListError as exc2:
-                            logger.info("relations for #%s failed: %s", media_id, exc2)
-                progress.advance(task, len(chunk))
+                    cached_relations.update(db_module.load_relations_cache(cache_conn, discovery_ids))
+                except Exception:
+                    pass
+                finally:
+                    cache_conn.close()
+            disc_edges, disc_new = await _fetch_relations_with_cache(discovery_ids, "discovery")
+            relation_edges.extend(disc_edges)
+            newly_fetched_rel.update(disc_new)
     finally:
         await client.close()
 
@@ -179,6 +240,8 @@ async def _sync(username: str, settings: Settings) -> None:
                 connection, works, candidates, edges, relation_rows,
                 username, synced_at, settings.embedding_model,
             )
+            if newly_fetched_rel:
+                db_module.save_relations_cache(connection, newly_fetched_rel)
 
             if candidates or works:
                 console.print("[cyan]Embedding candidates & taste profile on CPU (never touches the GPU)…[/cyan]")
@@ -930,6 +993,13 @@ def ask(
     console.print(answer)
 
 
+_RICH_TAG_RE = re.compile(r"\[/?[^\]]+\]")
+
+
+def _strip_rich(text: str) -> str:
+    return _RICH_TAG_RE.sub("", text).strip()
+
+
 @app.command()
 def chat(
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show the LLM's tool calls."),
@@ -938,6 +1008,7 @@ def chat(
     settings = get_settings()
     _require_synced(settings)
     history: list[dict] = []
+    seen_ids: set[int] = set()
     console.print("[bold]chat mode[/bold] — type [italic]/exit[/italic] to quit.")
     while True:
         try:
@@ -950,10 +1021,22 @@ def chat(
             break
         if not query:
             continue
-        answer = agent.run_agent(query, settings, history=history, on_tool_call=_log_tool if verbose else None)
+        newly_shown: set[int] = set()
+        answer = agent.run_agent(
+            query,
+            settings,
+            history=history,
+            on_tool_call=_log_tool if verbose else None,
+            exclude_ids=seen_ids,
+            shown_ids_out=newly_shown,
+        )
         console.print(answer)
+        seen_ids |= newly_shown
+        plain_summary = _strip_rich(answer)[:800]
         history.append({"role": "user", "content": query})
-        history.append({"role": "assistant", "content": answer})
+        history.append({"role": "assistant", "content": plain_summary})
+        if len(history) > 12:
+            history = history[-12:]
 
 
 if __name__ == "__main__":

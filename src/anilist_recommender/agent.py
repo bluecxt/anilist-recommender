@@ -151,6 +151,10 @@ TOOLS: list[dict[str, Any]] = [
                         "description": "Only from works the user scored >= this (0-100).",
                     },
                     "include_unreleased": {"type": "boolean", "description": "Include NOT_YET_RELEASED entries."},
+                    "source_title": {
+                        "type": "string",
+                        "description": "Optional specific anime/manga title to filter sequels for (e.g. 'Frieren').",
+                    },
                     "limit": {"type": "integer", "description": "Max results (default 25, up to 50)."},
                 },
                 "required": [],
@@ -203,6 +207,10 @@ TOOLS: list[dict[str, Any]] = [
                             "the manga/LN target's publication status."
                         ),
                     },
+                    "source_title": {
+                        "type": "string",
+                        "description": "Optional specific title to find its adaptation/source for (e.g. 'Frieren').",
+                    },
                     "limit": {"type": "integer", "description": "Max results (default 15, up to 40)."},
                 },
                 "required": ["direction"],
@@ -222,8 +230,9 @@ def load_profile(settings: Settings) -> dict[str, Any]:
     return {}
 
 
-def build_system_prompt(profile: dict[str, Any]) -> str:
+def build_system_prompt(profile: dict[str, Any], language: str = "fr") -> str:
     profile_json = json.dumps(profile, ensure_ascii=False)
+    reply_lang = "ENGLISH" if language == "en" else "FRENCH"
     return (
         "You are a rigorous, clinical anime/manga/light-novel/manhwa recommendation engine "
         "running fully offline. You reason only from the local database and the taste profile "
@@ -254,7 +263,7 @@ def build_system_prompt(profile: dict[str, Any]) -> str:
         "3. For search_new_recommendations, ALWAYS leave include_movies_or_ovas=false unless the "
         "user EXPLICITLY asks for films, OVAs, spéciaux or movies. Setting it to true without being "
         "asked floods the list with OVAs/shorts.\n"
-        "4. Answer meta questions in FRENCH. Do not add preamble, disclaimer or 'j'espère que ça "
+        f"4. Answer meta questions in {reply_lang}. Do not add preamble, disclaimer or 'j'espère que ça "
         "vous plaira' filler.\n\n"
         f"<taste_profile>\n{profile_json}\n</taste_profile>"
     )
@@ -576,8 +585,10 @@ def _normalize_category(value: Any) -> str:
 
 
 _NEGATION_HINT = re.compile(
-    r"\b(sans|sauf|except|excluding|without|no\b|not\b|ni\b|aucun[es]?|hors|"
-    r"pas d['e])\b",
+    r"(?:\b(?:sans|sauf|except|excluding|without|ni|aucun(?:e|es|s)?|hors)\b"
+    r"|\bnot\s+(?!only\b)\w+"
+    r"|\bno\s+(?:romance|harem|ecchi|school|high\s+school|gore|violence|fanservice|isekai|drama|tragedy|kids?|child|teen)\b"
+    r"|\bpas\s+d['e](?!\s*(?:id[ée]e|importance|avis)))",
     re.IGNORECASE,
 )
 
@@ -620,20 +631,21 @@ def _jev_p_yes(
 ) -> float:
     """Binary Yes/No probability for one candidate via 1-token logprobs.
 
-    Uses the log-probabilities of the affirmation vs negation tokens (softmax over
-    the two), so a confident 'Y' yields P≈1 and an ambiguous split lands near 0.5.
-    Falls back to a token-string heuristic when logprobs are unavailable.
+    Places the constant ``User request`` + ``Verification question`` prefix
+    BEFORE candidate details so llama-server / Ollama can reuse KV-cache across
+    all candidates. Handles one-sided confidence when the opposite token falls
+    out of ``top_logprobs``.
     """
     title = item["title"]
     genres = ", ".join(item.get("genres") or [])[:200]
     tags = ", ".join((item.get("tags") or [])[:8])[:200]
     synopsis = (item.get("description") or "").strip()[:500]
     user_prompt = (
-        f"Title: {title}\n"
-        f"Genres & Tags: {genres} | {tags}\n"
-        f"Synopsis: {synopsis}\n\n"
         f"User request: {user_query}\n"
-        f"Verification question: {filter_question}\n"
+        f"Verification question: {filter_question}\n\n"
+        f"Candidate Title: {title}\n"
+        f"Genres & Tags: {genres} | {tags}\n"
+        f"Synopsis: {synopsis}\n"
         "Answer (Y/N):"
     )
     messages = [
@@ -646,7 +658,7 @@ def _jev_p_yes(
         max_tokens=1,
         temperature=0.0,
         logprobs=True,
-        top_logprobs=5,
+        top_logprobs=15,
     )
     choice = response.choices[0]
 
@@ -657,12 +669,23 @@ def _jev_p_yes(
         top = []
 
     if top:
-        lp = {t.token: t.logprob for t in top if getattr(t, "logprob", None) is not None}
+        lp: dict[str, float] = {}
+        for tok in top:
+            raw_tok = getattr(tok, "token", None)
+            logprob = getattr(tok, "logprob", None)
+            if raw_tok is None or logprob is None:
+                continue
+            stripped = str(raw_tok).strip()
+            if stripped not in lp or logprob > lp[stripped]:
+                lp[stripped] = float(logprob)
         ly = max((lp[t] for t in _YES_TOKENS if t in lp), default=None)
         ln = max((lp[t] for t in _NO_TOKENS if t in lp), default=None)
         if ly is not None and ln is not None:
-            # Numerically stable softmax: P(Yes) = 1 / (1 + exp(ln - ly)).
             return 1.0 / (1.0 + math.exp(ln - ly))
+        if ly is not None:
+            return max(0.50, min(0.99, math.exp(ly)))
+        if ln is not None:
+            return min(0.50, max(0.01, 1.0 - math.exp(ln)))
 
     token = (choice.message.content or "").strip().upper()
     if token.startswith("Y") or token.startswith("O"):
@@ -689,7 +712,10 @@ def jev_logit_rerank(
     if not candidates:
         return candidates
     for item in candidates:
-        p = _jev_p_yes(client, settings, user_query, filter_question, item)
+        try:
+            p = _jev_p_yes(client, settings, user_query, filter_question, item)
+        except Exception:
+            p = 0.50
         item["jev_confidence"] = round(p * 100)
         item["final_score"] = round(item["final_score"] * (0.4 + 0.6 * p), 4)
 
@@ -827,6 +853,7 @@ def _search_new(
     settings: Settings,
     query: str = "",
     client: Any | None = None,
+    exclude_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     # Nickname/title resolution ("genre NGNL", "like tensura"): only trigger on
     # explicit similarity intent to avoid false positives from short titles.
@@ -886,11 +913,13 @@ def _search_new(
         semantic = query
 
     has_query = bool(semantic)
-    taste_vector = None if (has_query or anchor is not None) else embeddings_module.load_taste_vector(db)
-    # When semantic similarity, taste centroid, or anchor proximity will re-rank
-    # the pool, fetch a broader set than `target_limit` so good matches aren't
-    # clipped out before vector scoring runs (and MMR has diversity headroom).
-    pool_limit = max(fetch_limit, 100) if (has_query or anchor is not None or taste_vector) else max(fetch_limit * 3, 30)
+    taste_vector = None
+    if not has_query and anchor is None:
+        mtype = "ANIME" if category == "ANIME" else ("MANGA" if category != "ANY" else None)
+        taste_vector = embeddings_module.load_taste_vector(db, media_type=mtype)
+    # Fetch a broad SQL-filtered pool so vector scoring never clips PLANNING
+    # entries or lower-graph semantic matches before re-ranking.
+    pool_limit = 500 if (has_query or anchor is not None or taste_vector) else max(fetch_limit * 3, 30)
 
     rows = db_module.search_new_recommendations(
         db,
@@ -907,6 +936,8 @@ def _search_new(
         allow_adult=settings.allow_adult,
         adult_only=adult_only,
     )
+    if exclude_ids:
+        rows = [row for row in rows if int(row["media_id"]) not in exclude_ids]
 
     similarities: dict[int, float] = {}
     taste_sims: dict[int, float] | None = None
@@ -923,27 +954,41 @@ def _search_new(
             excluded=excluded,
         )
         if fetched is not None:
+            if exclude_ids:
+                fetched = [item for item in fetched if int(item["media_id"]) not in exclude_ids]
             if rerank:
                 fetched = jev_logit_rerank(client, settings, query, filter_question, fetched)
             return fetched[:target_limit]
         # Fall back: drop the anchor itself, rank survivors by document proximity.
         rows = [row for row in rows if row["media_id"] != anchor["id"]]
         anchor_text = embeddings_module.build_embedding_text(anchor)
-        similarities = embeddings_module.neighbor_similarities(
-            db, anchor_text, [row["media_id"] for row in rows], settings
+        anchor_vec = embeddings_module.embed_texts([anchor_text], settings)[0]
+        similarities = embeddings_module.cosine_similarities_for_ids(
+            db, anchor_vec, [row["media_id"] for row in rows], settings.embedding_model
         )
         has_query = True
     elif has_query:
         ids = [row["media_id"] for row in rows]
-        similarities = embeddings_module.query_similarities(db, semantic, ids, settings)
+        query_vec = embeddings_module.embed_query(semantic, settings)
+        similarities = embeddings_module.cosine_similarities_for_ids(
+            db, query_vec, ids, settings.embedding_model
+        )
     elif taste_vector is not None:
         ids = [row["media_id"] for row in rows]
-        taste_sims = embeddings_module.vector_similarities(db, taste_vector, ids)
+        taste_sims = embeddings_module.cosine_similarities_for_ids(
+            db, taste_vector, ids, settings.embedding_model
+        )
 
     ranked = rank_candidates(rows, similarities, has_query, settings, taste_similarities=taste_sims)
 
-    # Diversify with MMR + 1 entry per franchise root so a single studio/saga
-    # doesn't flood the list.
+    # Run JEV logit reranking BEFORE MMR diversity selection so the final
+    # returned order stays diversified and never shrinks below target_limit
+    # while valid diverse candidates remain.
+    if rerank:
+        pool_for_jev = ranked[:fetch_limit]
+        print(f"→ logit reranking ({len(pool_for_jev)} candidates)…", file=sys.stderr)
+        ranked = jev_logit_rerank(client, settings, query, filter_question, pool_for_jev)
+
     prequel_of, parent_of = scoring_module.derive_prequel_parent_maps(
         db_module.franchise_triples(db)
     )
@@ -952,21 +997,16 @@ def _search_new(
         for item in ranked
     }
     vectors_by_id = embeddings_module.load_vectors_by_ids(
-        db, [int(item["media_id"]) for item in ranked]
+        db, [int(item["media_id"]) for item in ranked], model=settings.embedding_model
     )
-    diverse_limit = fetch_limit if rerank else target_limit
-    ranked = embeddings_module.mmr_rerank(
+    return embeddings_module.mmr_rerank(
         ranked,
         vectors_by_id,
         root_of,
-        limit=diverse_limit,
+        limit=target_limit,
         lambda_param=0.72,
         max_per_franchise=1,
     )
-    if rerank:
-        print(f"→ logit reranking ({len(ranked)} candidates)…", file=sys.stderr)
-        ranked = jev_logit_rerank(client, settings, query, filter_question, ranked)
-    return ranked[:target_limit]
 
 
 def _strip_fences(text: str) -> str:
@@ -1032,8 +1072,12 @@ def _annotation_llm(client: Any, settings: Settings, prompt: str) -> str:
             temperature=0.3,
             response_format={"type": "json_object"},
         )
-    except Exception:
-        # A server/model that rejects the field — retry without it.
+    except Exception as exc:
+        # Only retry without response_format when the server rejects the field
+        # (HTTP 400 / BadRequestError) — never double a network timeout.
+        status_code = getattr(exc, "status_code", None)
+        if status_code not in (400, 422) and "response_format" not in str(exc).lower():
+            raise
         response = client.chat.completions.create(
             model=settings.llm_model, messages=messages, temperature=0.3
         )
@@ -1125,21 +1169,24 @@ def _render_search(
         badge = ""
         if item.get("jev_confidence") is not None:
             p = item["jev_confidence"] / 100.0
-            badge = f" · [Match: {_heat(p, 0.0, 1.0, str(item['jev_confidence']) + '%')}]"
+            badge = f" · \\[Match: {_heat(p, 0.0, 1.0, str(item['jev_confidence']) + '%')}]"
         lines.append(
             f"{index}. {anilist_link(item['title'], item.get('type'), item.get('media_id'))} "
             f"— {meta} · {i18n.t(lang, 'score')} {score_text}{badge}"
         )
         why = annotations.get(index)
         if why:
-            lines.append(f"   → {why}")
-        sources = list(item.get("positive_sources") or [])
-        sources += item.get("negative_warnings") or []
-        if sources:
-            # Highest user score first (strongest positive evidence), unrated last.
-            sources.sort(key=lambda s: -(s.get("score") or 0))
-            proches = " · ".join(_format_source_compact(s, settings) for s in sources[:6])
+            lines.append(f"   → {escape(why)}")
+        pos_sources = sorted(
+            list(item.get("positive_sources") or []), key=lambda s: -(s.get("score") or 0)
+        )
+        neg_warnings = list(item.get("negative_warnings") or [])
+        if pos_sources:
+            proches = " · ".join(_format_source_compact(s, settings) for s in pos_sources[:5])
             lines.append(f"   {i18n.t(lang, 'proche_de')} : {proches}")
+        if neg_warnings:
+            warns = " · ".join(_format_source_compact(s, settings) for s in neg_warnings[:3])
+            lines.append(f"   [red]⚠ {warns}[/red]")
         if index < len(items):
             lines.append("")
     return "\n".join(lines)
@@ -1274,7 +1321,18 @@ def _format_cross_media(rows: list[dict[str, Any]], settings: Settings, directio
     return "\n".join(lines)
 
 
+def _resolve_source_id(db: Any, source_title: str | None) -> int | None:
+    if not source_title or not source_title.strip():
+        return None
+    alias_hit = db_module.resolve_media_by_alias(db, source_title)
+    if alias_hit is not None:
+        return int(alias_hit["id"])
+    matches = db_module.find_media_by_title(db, source_title, limit=1)
+    return int(matches[0]["id"]) if matches else None
+
+
 def _franchise(args: dict[str, Any], db: Any, settings: Settings) -> str:
+    source_id = _resolve_source_id(db, args.get("source_title"))
     rows = db_module.find_unseen_franchise_entries(
         db,
         source_type=_to_str(args.get("source_type"), "ANIME"),
@@ -1282,6 +1340,7 @@ def _franchise(args: dict[str, Any], db: Any, settings: Settings) -> str:
         target_formats=_to_str_list(args.get("target_formats")) or None,
         min_parent_score=_to_int(args.get("min_parent_score"), 0),
         include_unreleased=_to_bool(args.get("include_unreleased")),
+        source_media_id=source_id,
         limit=_clamp_limit(args, 25, 50),
     )
     if not rows:
@@ -1294,12 +1353,14 @@ def _adaptations(args: dict[str, Any], db: Any, settings: Settings) -> str:
     if fmt in ("LIGHT_NOVEL", "LN"):
         fmt = "NOVEL"
     direction = _to_str(args.get("direction"), "ANIME_TO_PRINT")
+    source_id = _resolve_source_id(db, args.get("source_title"))
     rows = db_module.find_cross_media_adaptations(
         db,
         direction=direction,
         target_print_format=fmt,
         min_user_score=_to_int(args.get("min_user_score"), 0),
         only_finished_target=_to_bool(args.get("only_finished_target")),
+        source_media_id=source_id,
         limit=_clamp_limit(args, 15, 40),
     )
     if not rows:
@@ -1308,12 +1369,19 @@ def _adaptations(args: dict[str, Any], db: Any, settings: Settings) -> str:
 
 
 def execute_tool(
-    name: str, args: dict[str, Any], settings: Settings, query: str = "", client: Any | None = None
+    name: str,
+    args: dict[str, Any],
+    settings: Settings,
+    query: str = "",
+    client: Any | None = None,
+    exclude_ids: set[int] | None = None,
 ) -> str | list[dict[str, Any]]:
     connection = db_module.connect(settings.db_path)
     try:
         if name == "search_new_recommendations":
-            return _search_new(args, connection, settings, query, client=client)
+            return _search_new(
+                args, connection, settings, query, client=client, exclude_ids=exclude_ids
+            )
         if name == "find_unseen_franchise_entries":
             return _franchise(args, connection, settings)
         if name == "find_cross_media_adaptations":
@@ -1410,6 +1478,8 @@ def run_agent(
     settings: Settings,
     history: list[dict[str, Any]] | None = None,
     on_tool_call: Callable[[str, dict[str, Any]], None] | None = None,
+    exclude_ids: set[int] | None = None,
+    shown_ids_out: set[int] | None = None,
 ) -> str:
     # A request for adult content without `allow_adult` would only surface unrelated
     # titles (the is_adult exclusion empties the pool, so the vector search latches
@@ -1420,11 +1490,11 @@ def run_agent(
     from openai import OpenAI
 
     client = OpenAI(base_url=settings.llm_base_url, api_key="no-key", timeout=180.0)
-    system_prompt = build_system_prompt(load_profile(settings))
+    system_prompt = build_system_prompt(load_profile(settings), settings.language)
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     if history:
-        messages.extend(history)
+        messages.extend(history[-12:])  # sliding window (last 6 turns)
     messages.append({"role": "user", "content": query})
 
     for _ in range(MAX_TOOL_ROUNDS):
@@ -1455,7 +1525,7 @@ def run_agent(
                 calls.append(("call_0", name, args))
 
         if not calls:
-            return raw_content.strip()
+            return escape(raw_content.strip())
 
         if native:
             messages.append(
@@ -1479,8 +1549,12 @@ def run_agent(
         for call_id, name, args in calls:
             if on_tool_call is not None:
                 on_tool_call(name, args)
-            result = execute_tool(name, args, settings, query, client=client)
+            result = execute_tool(name, args, settings, query, client=client, exclude_ids=exclude_ids)
             if name == "search_new_recommendations" and isinstance(result, list):
+                if shown_ids_out is not None:
+                    for item in result:
+                        if item.get("media_id") is not None:
+                            shown_ids_out.add(int(item["media_id"]))
                 if not result:
                     content = i18n.t(settings.language, "no_results")
                 else:
