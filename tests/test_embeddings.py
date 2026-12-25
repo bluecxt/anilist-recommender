@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import sqlite3
 import unittest
 
 from anilist_recommender import embeddings
@@ -45,6 +47,57 @@ class TestTasteVectorAndMMR(unittest.TestCase):
         # First pick is #1 (highest score); second pick should be #4 (orthogonal)
         # rather than #2 (capped franchise) or #3 (redundant vector).
         self.assertEqual([r["media_id"] for r in result], [1, 4])
+
+
+class TestTasteClusters(unittest.TestCase):
+    def test_compute_taste_clusters_empty_without_positives(self) -> None:
+        self.assertEqual(embeddings.compute_taste_clusters([([1.0, 0.0], -1.0)]), [])
+
+    def test_compute_taste_clusters_separates_orthogonal_groups(self) -> None:
+        # 24 positive items -> k = min(4, max(1, 24 // 12)) = 2
+        items = [([1.0, 0.0], 1.0)] * 12 + [([0.0, 1.0], 1.0)] * 12
+        items.append(([-1.0, -1.0], -2.0))  # negative ignored
+        clusters = embeddings.compute_taste_clusters(items, max_k=4, max_iter=15)
+        self.assertEqual(len(clusters), 2)
+        for c in clusters:
+            self.assertAlmostEqual(math.sqrt(sum(x * x for x in c)), 1.0, places=6)
+        # Centroids should recover the two axes (order may vary).
+        sorted_c = sorted(clusters, key=lambda c: c[0])
+        self.assertAlmostEqual(sorted_c[0][1], 1.0, places=6)
+        self.assertAlmostEqual(sorted_c[1][0], 1.0, places=6)
+
+    def test_load_taste_clusters_and_max_cluster_similarities(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute(
+            "CREATE TABLE embedding_cache (media_id INTEGER, model TEXT, vector TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            ("taste_clusters_anime", json.dumps([[1.0, 0.0], [0.0, 1.0]])),
+        )
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            ("taste_clusters", json.dumps([[0.5, 0.5]])),
+        )
+        conn.executemany(
+            "INSERT INTO embedding_cache (media_id, model, vector) VALUES (?, ?, ?)",
+            [
+                (1, "m", json.dumps([1.0, 0.0])),
+                (2, "m", json.dumps([0.0, 1.0])),
+                (3, "m", json.dumps([-1.0, -1.0])),
+            ],
+        )
+        loaded_anime = embeddings.load_taste_clusters(conn, media_type="ANIME")
+        self.assertEqual(loaded_anime, [[1.0, 0.0], [0.0, 1.0]])
+        loaded_fallback = embeddings.load_taste_clusters(conn, media_type="MANGA")
+        self.assertEqual(loaded_fallback, [[0.5, 0.5]])
+        sims = embeddings.max_cluster_similarities(conn, loaded_anime, [1, 2, 3], model="m")
+        self.assertAlmostEqual(sims[1], 1.0)
+        self.assertAlmostEqual(sims[2], 1.0)
+        self.assertAlmostEqual(sims[3], 0.0)
+        conn.close()
 
 
 if __name__ == "__main__":

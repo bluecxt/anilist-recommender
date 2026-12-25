@@ -41,6 +41,7 @@ MEDIA_FIELDS = """
   chapters
   volumes
   countryOfOrigin
+  seasonYear
   averageScore
   popularity
   isAdult
@@ -80,6 +81,7 @@ RECOMMENDATION_MEDIA_FIELDS = """
   chapters
   volumes
   countryOfOrigin
+  seasonYear
   averageScore
   popularity
   isAdult
@@ -466,7 +468,7 @@ def clean_description(raw: str | None) -> str:
 def normalize_media(raw: dict[str, Any]) -> dict[str, Any]:
     """Map a raw GraphQL `Media` object to the flat dict used everywhere else."""
     title = raw.get("title") or {}
-    tags: list[str] = []
+    tags: list[tuple[int, str]] = []
     for tag in raw.get("tags") or []:
         name = tag.get("name")
         if not name:
@@ -496,11 +498,13 @@ def normalize_media(raw: dict[str, Any]) -> dict[str, Any]:
         "chapters": raw.get("chapters"),
         "volumes": raw.get("volumes"),
         "country_of_origin": raw.get("countryOfOrigin"),
+        "season_year": raw.get("seasonYear"),
         "average_score": raw.get("averageScore"),
         "popularity": raw.get("popularity"),
         "is_adult": bool(raw.get("isAdult")),
         "genres": list(raw.get("genres") or []),
         "tags": [name for _, name in tags],
+        "tag_ranks": {name: rank for rank, name in tags},
         "studios": studios,
         "description": clean_description(raw.get("description")),
     }

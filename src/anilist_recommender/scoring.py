@@ -336,7 +336,9 @@ def compute_graph_scores(
                 positive.append((contribution, source))
             elif work.weight < 0.0:
                 negative.append(source)
-        cand.graph_score = total
+        pop = int(cand.media.get("popularity") or 1000)
+        hub_damp = 1.0 / (1.0 + 0.15 * math.log10(max(pop, 1000) / 1000.0))
+        cand.graph_score = total * hub_damp
         positive.sort(key=lambda pair: -pair[0])
         cand.positive_sources = [evidence for _, evidence in positive]
         cand.negative_warnings = negative
@@ -485,15 +487,25 @@ def apply_prequel_gatekeeping(
             existing_all_ids = existing_pos_ids | existing_neg_ids
             all_incoming = candidate.positive_sources + candidate.negative_warnings
             if all_incoming:
-                novel_score = 0.0
+                novel_contribs: list[tuple[int, float]] = []
+                seen_incoming: set[int] = set()
                 for src in all_incoming:
                     sid = src.get("media_id")
-                    if sid is None or int(sid) in existing_all_ids:
+                    if sid is None:
                         continue
+                    sid = int(sid)
+                    if sid in existing_all_ids or sid in seen_incoming:
+                        continue
+                    seen_incoming.add(sid)
                     weight = float(src.get("weight") or 0.0)
                     rating = float(src.get("rating") or 0.0)
-                    novel_score += weight * math.log1p(max(0.0, rating))
-                target.graph_score += novel_score
+                    novel_contribs.append((sid, weight * math.log1p(max(0.0, rating))))
+                if novel_contribs:
+                    src_root_of = {
+                        sid: chain_root(sid, prequel_of, parent_of) for sid, _ in novel_contribs
+                    }
+                    damped_novel = amortize_contributions(novel_contribs, src_root_of)
+                    target.graph_score += sum(c for _, c in damped_novel)
             else:
                 target.graph_score += candidate.graph_score
             target.positive_sources = _merge_sources(
@@ -613,8 +625,10 @@ def build_taste_profile(
             for genre in media.get("genres") or []:
                 genre_score[genre] += work.weight
                 genre_count[genre] += 1
+            tag_ranks = media.get("tag_ranks") or {}
             for tag in media.get("tags") or []:
-                tag_score[tag] += work.weight
+                tag_weight = max(0.2, tag_ranks.get(tag, 70) / 100.0)
+                tag_score[tag] += work.weight * tag_weight
                 tag_count[tag] += 1
             for studio in media.get("studios") or []:
                 studio_score[studio] += work.weight

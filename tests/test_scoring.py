@@ -36,6 +36,7 @@ def _media(
         "is_adult": is_adult,
         "genres": genres or [],
         "tags": tags or [],
+        "tag_ranks": {},
         "studios": [],
         "description": "",
     }
@@ -91,6 +92,24 @@ class TestComputeGraphScores(unittest.TestCase):
         self.assertEqual(by_id[6].source_pool, "BOTH")
         self.assertEqual(by_id[99].source_pool, "DISCOVERY")
 
+    def test_hub_popularity_damping_curbs_mega_hits(self) -> None:
+        works = [_work(1, status="COMPLETED", weight=2.0)]
+        niche = _media(10, title="Niche")
+        niche["popularity"] = 1000
+        mega = _media(11, title="MegaHit")
+        mega["popularity"] = 100000
+        rec_edges = [
+            (1, 10, niche),
+            (1, 10, mega),
+        ]
+        by_id = {c.media_id: c for c in scoring.compute_graph_scores(works, rec_edges)}
+        expected_niche = 2.0 * math.log1p(10.0)
+        expected_mega = expected_niche / (1.0 + 0.15 * math.log10(100.0))
+        self.assertAlmostEqual(by_id[10].graph_score, expected_niche)
+        self.assertAlmostEqual(by_id[11].graph_score, expected_mega)
+        self.assertGreater(by_id[10].graph_score, by_id[11].graph_score)
+        self.assertGreater(by_id[11].graph_score, 0.0)
+
 
 class TestAmortizeContributions(unittest.TestCase):
     def test_damps_same_franchise_by_inv_sqrt_rank(self) -> None:
@@ -111,6 +130,29 @@ class TestPrequelGatekeeping(unittest.TestCase):
         survivors = scoring.apply_prequel_gatekeeping(works, [c_root, c_seq], prequel_of, {})
         self.assertEqual([c.media_id for c in survivors], [10])
         self.assertAlmostEqual(survivors[0].graph_score, 8.0)
+
+    def test_multi_hop_transfer_amortizes_same_franchise_sources(self) -> None:
+        works = [
+            _work(1, status="COMPLETED", weight=2.0),
+            _work(2, status="COMPLETED", weight=2.0),
+        ]
+        c_root = scoring.Candidate(media_id=10, media=_media(10, title="S1"), graph_score=1.0)
+        c_seq = scoring.Candidate(
+            media_id=11,
+            media=_media(11, title="S2"),
+            graph_score=0.0,
+            positive_sources=[
+                {"media_id": 1, "weight": 2.0, "rating": 10},
+                {"media_id": 2, "weight": 2.0, "rating": 10},
+            ],
+        )
+        # Sources 1 and 2 belong to the same franchise (2 is sequel of 1).
+        prequel_of = {11: 10, 2: 1}
+        survivors = scoring.apply_prequel_gatekeeping(works, [c_root, c_seq], prequel_of, {})
+        self.assertEqual([c.media_id for c in survivors], [10])
+        contrib = 2.0 * math.log1p(10.0)
+        expected = 1.0 + contrib + contrib / math.sqrt(2.0)
+        self.assertAlmostEqual(survivors[0].graph_score, expected)
 
 
 class TestBuildTasteProfileAntiTags(unittest.TestCase):
@@ -133,6 +175,15 @@ class TestBuildTasteProfileAntiTags(unittest.TestCase):
         self.assertNotIn("Loved", anti_names)
         self.assertNotIn("Common", anti_names)
         self.assertGreater(profile["anti_tags"][0]["lift"], 1.0)
+
+    def test_tag_ranks_weight_central_tags_higher(self) -> None:
+        w = _work(1, status="COMPLETED", weight=2.0, tags=["Central", "Minor"])
+        w.media["tag_ranks"] = {"Central": 95, "Minor": 20}
+        profile = scoring.build_taste_profile("tester", [w], {})
+        scores = {item["name"]: item["score"] for item in profile["top_tags"]}
+        self.assertAlmostEqual(scores["Central"], round(2.0 * 0.95, 2))
+        self.assertAlmostEqual(scores["Minor"], round(2.0 * 0.2, 2))
+        self.assertGreater(scores["Central"], scores["Minor"])
 
 
 if __name__ == "__main__":

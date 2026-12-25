@@ -224,6 +224,88 @@ def compute_taste_vector(
     return _normalize(pos)
 
 
+def compute_taste_clusters(
+    weighted_vectors: list[tuple[list[float], float]],
+    max_k: int = 4,
+    max_iter: int = 15,
+) -> list[list[float]]:
+    """Pure-Python spherical k-means over positive weighted vectors.
+
+    Returns unit-normalized cluster centroids (or ``[]`` if there are no positives).
+    """
+    pos_items: list[tuple[list[float], float]] = []
+    dim: int | None = None
+    for vec, weight in weighted_vectors:
+        if weight <= 0.0 or not vec:
+            continue
+        if dim is None:
+            dim = len(vec)
+        elif len(vec) != dim:
+            continue
+        normed = _normalize(vec)
+        if normed is not None:
+            pos_items.append((normed, float(weight)))
+    if not pos_items or dim is None:
+        return []
+
+    k = min(max_k, max(1, len(pos_items) // 12))
+    if k <= 1:
+        centroid = [0.0] * dim
+        for vec, weight in pos_items:
+            for i, val in enumerate(vec):
+                centroid[i] += val * weight
+        normed_c = _normalize(centroid)
+        return [normed_c] if normed_c is not None else []
+
+    # Deterministic farthest-point initialization: seed with the highest-weight item.
+    first_idx = max(range(len(pos_items)), key=lambda i: (pos_items[i][1], -i))
+    chosen_indices = [first_idx]
+    centroids = [list(pos_items[first_idx][0])]
+
+    while len(centroids) < k:
+        best_idx = -1
+        best_min_sim = float("inf")
+        for idx, (vec, _) in enumerate(pos_items):
+            if idx in chosen_indices:
+                continue
+            max_sim = max(_dot(vec, c) for c in centroids)
+            if max_sim < best_min_sim:
+                best_min_sim = max_sim
+                best_idx = idx
+        if best_idx < 0:
+            break
+        chosen_indices.append(best_idx)
+        centroids.append(list(pos_items[best_idx][0]))
+
+    assignments = [-1] * len(pos_items)
+    for _ in range(max_iter):
+        changed = False
+        new_assignments: list[int] = []
+        for idx, (vec, _) in enumerate(pos_items):
+            best_c = max(range(len(centroids)), key=lambda ci: (_dot(vec, centroids[ci]), -ci))
+            new_assignments.append(best_c)
+            if best_c != assignments[idx]:
+                changed = True
+        assignments = new_assignments
+        if not changed:
+            break
+
+        sums = [[0.0] * dim for _ in range(len(centroids))]
+        weights = [0.0] * len(centroids)
+        for (vec, weight), ci in zip(pos_items, assignments):
+            weights[ci] += weight
+            target = sums[ci]
+            for i, val in enumerate(vec):
+                target[i] += val * weight
+        for ci in range(len(centroids)):
+            if weights[ci] > 0.0:
+                normed_c = _normalize(sums[ci])
+                if normed_c is not None:
+                    centroids[ci] = normed_c
+
+    return centroids
+
+
 def load_taste_vector(db: sqlite3.Connection, media_type: str | None = None) -> list[float] | None:
     keys: list[str] = []
     if media_type == "ANIME":
@@ -242,6 +324,34 @@ def load_taste_vector(db: sqlite3.Connection, media_type: str | None = None) -> 
         except (TypeError, ValueError):
             continue
     return None
+
+
+def load_taste_clusters(
+    db: sqlite3.Connection, media_type: str | None = None
+) -> list[list[float]]:
+    keys: list[str] = []
+    if media_type == "ANIME":
+        keys.append("taste_clusters_anime")
+    elif media_type == "MANGA":
+        keys.append("taste_clusters_manga")
+    keys.append("taste_clusters")
+    for key in keys:
+        row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        if not row or not row["value"]:
+            continue
+        try:
+            clusters = json.loads(row["value"])
+            if isinstance(clusters, list) and clusters:
+                parsed = [
+                    [float(x) for x in c]
+                    for c in clusters
+                    if isinstance(c, list) and c
+                ]
+                if parsed:
+                    return parsed
+        except (TypeError, ValueError):
+            continue
+    return []
 
 
 def vector_similarities(
@@ -313,6 +423,27 @@ def cosine_similarities_for_ids(
         if len(vec) != dim:
             continue
         similarities[mid] = max(0.0, min(1.0, _dot(query_vector, vec)))
+    return similarities
+
+
+def max_cluster_similarities(
+    db: sqlite3.Connection,
+    clusters: list[list[float]],
+    candidate_ids: list[int],
+    model: str | None = None,
+) -> dict[int, float]:
+    """Exact max cosine similarity in [0, 1] against a list of unit taste clusters."""
+    if not clusters or not candidate_ids:
+        return {}
+    vectors = load_vectors_by_ids(db, candidate_ids, model=model)
+    if not vectors:
+        return {}
+    similarities: dict[int, float] = {}
+    for mid, vec in vectors.items():
+        dim = len(vec)
+        sims = [_dot(vec, c) for c in clusters if len(c) == dim]
+        if sims:
+            similarities[mid] = max(0.0, min(1.0, max(sims)))
     return similarities
 
 
