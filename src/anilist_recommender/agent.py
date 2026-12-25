@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import inspect
 import json
 import math
 import re
@@ -105,6 +106,17 @@ TOOLS: list[dict[str, Any]] = [
                     },
                     "required_genres_or_tags": {"type": "array", "items": {"type": "string"}},
                     "excluded_genres_or_tags": {"type": "array", "items": {"type": "string"}},
+                    "similar_to_title": {
+                        "type": "string",
+                        "description": (
+                            "Optional reference title when the user explicitly asks for works "
+                            "similar to a specific anime/manga (e.g. 'Frieren', 'Steins;Gate')."
+                        ),
+                    },
+                    "min_year": {"type": "integer", "description": "Optional minimum release year."},
+                    "max_year": {"type": "integer", "description": "Optional maximum release year."},
+                    "studio": {"type": "string", "description": "Optional animation studio name (case-insensitive substring)."},
+                    "max_popularity": {"type": "integer", "description": "Optional max AniList popularity (for hidden gems)."},
                     "semantic_query": {"type": "string", "description": "English mood/theme description for vector search."},
                     "strict_filter_question": {
                         "type": "string",
@@ -217,6 +229,28 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_title",
+            "description": (
+                "Inspect full details of a specific anime/manga/LN/manhwa in the local "
+                "database (format, length, year, score, studios, genres, tags, full synopsis, "
+                "and collaborative recommendation sources). Use when the user asks 'pourquoi X?', "
+                "'synopsis de X', or details about a named title."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Title or nickname of the work to inspect (e.g. 'Frieren', 'Monster').",
+                    },
+                },
+                "required": ["title"],
+            },
+        },
+    },
 ]
 
 
@@ -249,6 +283,8 @@ def build_system_prompt(profile: dict[str, Any], language: str = "fr") -> str:
         "search_new_recommendations.\n"
         "3. HAS a manga/LN, WANTS its anime adaptation → "
         "find_cross_media_adaptations(direction=PRINT_TO_ANIME).\n"
+        "4. \"pourquoi X?\", \"synopsis de X\", \"détails sur X\", \"parle-moi de X\" → "
+        "inspect_title(title=X).\n"
         "Rule of thumb: \"conseille-moi une suite …\" is about a CONTINUATION, not a discovery — "
         "use the franchise or cross-media tool, never search.\n"
         "DIRECTION (critical, never invert): if the user names an ANIME they finished/watched and "
@@ -351,6 +387,7 @@ def rank_candidates(
     settings: Settings,
     *,
     taste_similarities: dict[int, float] | None = None,
+    anti_tags: list[str] | set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Final blended score per candidate.
 
@@ -414,6 +451,7 @@ def rank_candidates(
     sim_norm_map = _normalize_sims(similarities) if has_query else {}
     has_taste = bool(taste_similarities) and not has_query
     taste_norm_map = _normalize_sims(taste_similarities) if has_taste else {}
+    anti_set = {str(t).strip().lower() for t in (anti_tags or []) if str(t).strip()}
     now = time.time()
     ranked: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
@@ -446,6 +484,15 @@ def rank_candidates(
             final = graph_norm * 0.55 + taste_norm * 0.20 + planning * 0.10 + quality * 0.15
         else:
             final = graph_norm * 0.75 + quality * 0.15 + planning * 0.10
+        penalty = 0.0
+        if anti_set:
+            labels = {str(g).strip().lower() for g in (row.get("genres") or [])} | {
+                str(t).strip().lower() for t in (row.get("tags") or [])
+            }
+            matched_anti = len(labels & anti_set)
+            if matched_anti:
+                penalty = min(0.12, 0.04 * matched_anti)
+                final -= penalty
         ranked.append(
             {
                 "media_id": row["media_id"],
@@ -470,6 +517,7 @@ def rank_candidates(
                 "taste_similarity": round(taste_sim, 3) if has_taste else None,
                 "quality_factor": round(quality, 3),
                 "planning_decay": round(decay, 3) if planning > 0 else None,
+                "anti_tag_penalty": round(-penalty, 4) if penalty else 0.0,
                 "final_score": round(final, 4),
                 "positive_sources": row["positive_sources"],
                 "negative_warnings": row["negative_warnings"],
@@ -559,7 +607,7 @@ def _wants_adult(query: str) -> bool:
 
 
 _SIMILAR_HINT = re.compile(
-    r"\b(comme|genre|style|proche\s+de|similaire|ressembl\w*|like|similar\s+to)\b",
+    r"\b(comme|proche\s+de|similaire|ressembl\w*|similar\s+to)\b",
     re.IGNORECASE,
 )
 
@@ -642,7 +690,9 @@ def _jev_p_yes(
     synopsis = (item.get("description") or "").strip()[:500]
     user_prompt = (
         f"User request: {user_query}\n"
-        f"Verification question: {filter_question}\n\n"
+        f"Verification question: {filter_question}\n"
+        "Does the candidate SATISFY the user's requirement including all exclusions? "
+        "Answer Y if it complies, N if it violates it.\n\n"
         f"Candidate Title: {title}\n"
         f"Genres & Tags: {genres} | {tags}\n"
         f"Synopsis: {synopsis}\n"
@@ -761,6 +811,13 @@ def _anchor_candidate(media: dict[str, Any], rating: int, anchor: dict[str, Any]
     }
 
 
+def _matches_term(term: str, haystack: set[str]) -> bool:
+    if len(term) <= 4:
+        pat = r"(?<!\w)" + re.escape(term) + r"(?!\w)"
+        return any(re.search(pat, item) is not None for item in haystack)
+    return any(term in item for item in haystack)
+
+
 def _anchor_recommendations(
     settings: Settings,
     db: Any,
@@ -769,6 +826,13 @@ def _anchor_recommendations(
     *,
     category: str | None = None,
     excluded: list[str] | None = None,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    client: Any | None = None,
+    query: str = "",
+    filter_question: str = "",
+    rerank: bool = False,
+    exclude_ids: set[int] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Fetch the anchor's own AniList community recommendations ('similar to X').
 
@@ -778,11 +842,11 @@ def _anchor_recommendations(
     the caller falls back to the local tag/embedding search.
     """
     async def _fetch() -> list[dict[str, Any]]:
-        client = gc_module.AniListClient(min_interval=settings.request_interval)
+        client_api = gc_module.AniListClient(min_interval=settings.request_interval)
         try:
-            return await client.fetch_recommendations(anchor["id"], per_page=20)
+            return await client_api.fetch_recommendations(anchor["id"], per_page=20)
         finally:
-            await client.close()
+            await client_api.close()
 
     try:
         nodes = asyncio.run(_fetch())
@@ -792,6 +856,8 @@ def _anchor_recommendations(
         return None
 
     exclude = db_module.excluded_from_discovery_ids(db) | {anchor["id"]}
+    if exclude_ids:
+        exclude |= exclude_ids
     excluded_terms = [t.strip().lower() for t in (excluded or []) if t.strip()]
     candidates: list[dict[str, Any]] = []
     for node in nodes:
@@ -828,11 +894,20 @@ def _anchor_recommendations(
             continue
         if category == "ANY_PRINT" and media.get("type") != "MANGA":
             continue
+        length_val = (
+            media.get("episodes")
+            if media.get("type") == "ANIME"
+            else (media.get("chapters") or media.get("volumes"))
+        )
+        if min_length is not None and length_val is not None and int(length_val) < min_length:
+            continue
+        if max_length is not None and (length_val is None or int(length_val) > max_length):
+            continue
         if excluded_terms:
             haystack = {g.lower() for g in (media.get("genres") or [])} | {
                 t.lower() for t in (media.get("tags") or [])
             }
-            if any(term in item for term in excluded_terms for item in haystack):
+            if any(_matches_term(term, haystack) for term in excluded_terms):
                 continue
         candidates.append(_anchor_candidate(media, int(rating), anchor, settings))
 
@@ -843,8 +918,57 @@ def _anchor_recommendations(
     top = max((c["final_score"] for c in candidates), default=0.0) or 1.0
     for c in candidates:
         c["final_score"] = round(c["final_score"] / top, 4)
+    if rerank and client is not None and filter_question:
+        candidates = jev_logit_rerank(client, settings, query, filter_question, candidates)
+    prequel_of, parent_of = scoring_module.derive_prequel_parent_maps(
+        db_module.franchise_triples(db)
+    )
+    root_of = {
+        int(item["media_id"]): scoring_module.chain_root(int(item["media_id"]), prequel_of, parent_of)
+        for item in candidates
+    }
+    vectors_by_id = embeddings_module.load_vectors_by_ids(
+        db, [int(item["media_id"]) for item in candidates], model=settings.embedding_model
+    )
+    reranked = embeddings_module.mmr_rerank(
+        candidates,
+        vectors_by_id,
+        root_of,
+        limit=limit,
+        lambda_param=0.72,
+        max_per_franchise=1,
+    )
     print(f"→ fetched {len(candidates)} similar titles from AniList", file=sys.stderr)
-    return candidates[:limit]
+    return reranked
+
+
+def _resolve_anchor_media(db: Any, text: str) -> dict[str, Any] | None:
+    hit = db_module.resolve_media_by_alias(db, text)
+    if hit is not None:
+        return hit
+    matches = db_module.find_media_by_title(db, text, limit=1)
+    if not matches:
+        return None
+    media = dict(matches[0])
+    for key in ("genres", "tags"):
+        raw = media.get(key)
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw or "[]")
+                media[key] = parsed if isinstance(parsed, list) else []
+            except (TypeError, ValueError):
+                media[key] = []
+    return media
+
+
+def _extract_anti_tags(profile: dict[str, Any]) -> list[str]:
+    raw_anti = profile.get("anti_tags") or []
+    out: list[str] = []
+    for item in raw_anti:
+        name = item.get("name") if isinstance(item, dict) else item
+        if isinstance(name, str) and name.strip():
+            out.append(name.strip())
+    return out
 
 
 def _search_new(
@@ -855,13 +979,15 @@ def _search_new(
     client: Any | None = None,
     exclude_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
-    # Nickname/title resolution ("genre NGNL", "like tensura"): only trigger on
-    # explicit similarity intent to avoid false positives from short titles.
-    anchor = (
-        db_module.resolve_media_by_alias(db, query)
-        if (query and _wants_similar(query))
-        else None
-    )
+    # Nickname/title resolution: prefer explicit `similar_to_title` from the tool call,
+    # otherwise only trigger on unambiguous similarity cues in the user query.
+    explicit_anchor = _to_str(args.get("similar_to_title"), "")
+    if explicit_anchor:
+        anchor = _resolve_anchor_media(db, explicit_anchor)
+    elif query and _wants_similar(query):
+        anchor = db_module.resolve_media_by_alias(db, query)
+    else:
+        anchor = None
 
     # Adult content is often OVA/short format and lives in BOTH anime and manga, so
     # an explicit adult request widens the format/category filters and pins the pool
@@ -876,25 +1002,30 @@ def _search_new(
         category = "ANY"
         include_movies = True
         min_length = max_length = max_volumes = None
+        min_year = max_year = max_popularity = None
+        studio = None
         required = excluded = None
         adult_only = True
     else:
         raw_cat = args.get("category")
         category = _normalize_category(raw_cat)
+        min_length = _to_int(args.get("min_length"))
+        max_length = _to_int(args.get("max_length"))
+        max_volumes = _to_int(args.get("max_volumes"))
+        min_year = _to_int(args.get("min_year"))
+        max_year = _to_int(args.get("max_year"))
+        studio = _to_str(args.get("studio"), "") or None
+        max_popularity = _to_int(args.get("max_popularity"))
         if anchor is not None:
             # Respect an explicit medium if the user requested one; otherwise
             # default to the anchor's own medium.
             if not raw_cat:
                 category = "ANIME" if anchor["type"] == "ANIME" else "ANY_PRINT"
             include_movies = True
-            min_length = max_length = max_volumes = None
             required = (anchor.get("tags") or [])[:6]
             excluded = _to_str_list(args.get("excluded_genres_or_tags")) or None
         else:
             include_movies = _to_bool(args.get("include_movies_or_ovas")) and _wants_movies(query)
-            min_length = _to_int(args.get("min_length"))
-            max_length = _to_int(args.get("max_length"))
-            max_volumes = _to_int(args.get("max_volumes"))
             required = _to_str_list(args.get("required_genres_or_tags"))
             excluded = _to_str_list(args.get("excluded_genres_or_tags"))
         adult_only = False
@@ -913,29 +1044,46 @@ def _search_new(
         semantic = query
 
     has_query = bool(semantic)
+    load_clusters_fn = getattr(embeddings_module, "load_taste_clusters", None)
+    max_cluster_sims_fn = getattr(embeddings_module, "max_cluster_similarities", None)
+    taste_clusters: list[list[float]] = []
     taste_vector = None
     if not has_query and anchor is None:
         mtype = "ANIME" if category == "ANIME" else ("MANGA" if category != "ANY" else None)
-        taste_vector = embeddings_module.load_taste_vector(db, media_type=mtype)
-    # Fetch a broad SQL-filtered pool so vector scoring never clips PLANNING
-    # entries or lower-graph semantic matches before re-ranking.
-    pool_limit = 500 if (has_query or anchor is not None or taste_vector) else max(fetch_limit * 3, 30)
+        if callable(load_clusters_fn) and callable(max_cluster_sims_fn):
+            taste_clusters = load_clusters_fn(db, media_type=mtype) or []
+        if not taste_clusters:
+            taste_vector = embeddings_module.load_taste_vector(db, media_type=mtype)
+    # Do not clip the pool before vector scoring so PLANNING entries at
+    # graph_score == 0 are always considered.
+    vector_scoring_active = bool(has_query or anchor is not None or taste_clusters or taste_vector)
+    pool_limit = None if vector_scoring_active else max(fetch_limit * 3, 30)
 
-    rows = db_module.search_new_recommendations(
-        db,
-        category=category,
-        include_movies_or_ovas=include_movies,
-        min_length=min_length,
-        max_length=max_length,
-        max_volumes=max_volumes,
-        source_pool=_to_str(args.get("source_pool"), "BOTH"),
-        only_finished=_to_bool(args.get("only_finished")),
-        required=required,
-        excluded=excluded,
-        limit=pool_limit,
-        allow_adult=settings.allow_adult,
-        adult_only=adult_only,
-    )
+    search_kwargs: dict[str, Any] = {
+        "category": category,
+        "include_movies_or_ovas": include_movies,
+        "min_length": min_length,
+        "max_length": max_length,
+        "max_volumes": max_volumes,
+        "source_pool": _to_str(args.get("source_pool"), "BOTH"),
+        "only_finished": _to_bool(args.get("only_finished")),
+        "required": required,
+        "excluded": excluded,
+        "limit": pool_limit,
+        "allow_adult": settings.allow_adult,
+        "adult_only": adult_only,
+    }
+    supported_params = inspect.signature(db_module.search_new_recommendations).parameters
+    for opt_key, opt_val in (
+        ("min_year", min_year),
+        ("max_year", max_year),
+        ("studio", studio),
+        ("max_popularity", max_popularity),
+    ):
+        if opt_key in supported_params:
+            search_kwargs[opt_key] = opt_val
+
+    rows = db_module.search_new_recommendations(db, **search_kwargs)
     if exclude_ids:
         rows = [row for row in rows if int(row["media_id"]) not in exclude_ids]
 
@@ -949,15 +1097,18 @@ def _search_new(
             settings,
             db,
             anchor,
-            fetch_limit if rerank else target_limit,
+            target_limit,
             category=category,
             excluded=excluded,
+            min_length=min_length,
+            max_length=max_length,
+            client=client,
+            query=query,
+            filter_question=filter_question,
+            rerank=rerank,
+            exclude_ids=exclude_ids,
         )
         if fetched is not None:
-            if exclude_ids:
-                fetched = [item for item in fetched if int(item["media_id"]) not in exclude_ids]
-            if rerank:
-                fetched = jev_logit_rerank(client, settings, query, filter_question, fetched)
             return fetched[:target_limit]
         # Fall back: drop the anchor itself, rank survivors by document proximity.
         rows = [row for row in rows if row["media_id"] != anchor["id"]]
@@ -973,13 +1124,24 @@ def _search_new(
         similarities = embeddings_module.cosine_similarities_for_ids(
             db, query_vec, ids, settings.embedding_model
         )
+    elif taste_clusters and callable(max_cluster_sims_fn):
+        ids = [row["media_id"] for row in rows]
+        taste_sims = max_cluster_sims_fn(db, taste_clusters, ids, settings.embedding_model)
     elif taste_vector is not None:
         ids = [row["media_id"] for row in rows]
         taste_sims = embeddings_module.cosine_similarities_for_ids(
             db, taste_vector, ids, settings.embedding_model
         )
 
-    ranked = rank_candidates(rows, similarities, has_query, settings, taste_similarities=taste_sims)
+    anti_tags = _extract_anti_tags(load_profile(settings))
+    ranked = rank_candidates(
+        rows,
+        similarities,
+        has_query,
+        settings,
+        taste_similarities=taste_sims,
+        anti_tags=anti_tags,
+    )
 
     # Run JEV logit reranking BEFORE MMR diversity selection so the final
     # returned order stays diversified and never shrinks below target_limit
@@ -1108,7 +1270,7 @@ def _annotate_search(
         sources = " · ".join(
             _format_source(s, settings) for s in (item.get("positive_sources") or [])
         )[:160] or "—"
-        synopsis = (item.get("description") or "").strip()[:140]
+        synopsis = (item.get("description") or "").strip()[:300]
         bullets.append(
             f"{index}. {item['title']} | {item.get('format')} {item['length']} | "
             f"genres: {genres} | tags: {tags} | {i18n.t(lang, 'proche_de')}: {sources} | "
@@ -1335,7 +1497,7 @@ def _franchise(args: dict[str, Any], db: Any, settings: Settings) -> str:
     source_id = _resolve_source_id(db, args.get("source_title"))
     rows = db_module.find_unseen_franchise_entries(
         db,
-        source_type=_to_str(args.get("source_type"), "ANIME"),
+        source_type=_to_str(args.get("source_type"), "BOTH"),
         relation_types=_to_str_list(args.get("relation_types")) or ["SEQUEL", "SIDE_STORY"],
         target_formats=_to_str_list(args.get("target_formats")) or None,
         min_parent_score=_to_int(args.get("min_parent_score"), 0),
@@ -1368,6 +1530,75 @@ def _adaptations(args: dict[str, Any], db: Any, settings: Settings) -> str:
     return _format_cross_media(rows, settings, direction)
 
 
+def _inspect_title(args: dict[str, Any], db: Any, settings: Settings) -> str:
+    lang = settings.language
+    raw_title = _to_str(args.get("title"), "")
+    if not raw_title:
+        return i18n.t(lang, "title_not_found", title="")
+    media_id = _resolve_source_id(db, raw_title)
+    if media_id is None:
+        return i18n.t(lang, "title_not_found", title=raw_title)
+
+    row = db.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    if row is None:
+        return i18n.t(lang, "title_not_found", title=raw_title)
+    media = dict(row)
+
+    def _parse_list(val: Any) -> list[Any]:
+        if isinstance(val, list):
+            return val
+        try:
+            parsed = json.loads(val or "[]")
+            return parsed if isinstance(parsed, list) else []
+        except (TypeError, ValueError):
+            return []
+
+    title = pick_title(media, settings.title_language)
+    meta_bits = [b for b in (media.get("format"), _length_label(media, lang), i18n.status(lang, media.get("status") or "")) if b]
+    header = f"{anilist_link(title, media.get('type'), media_id)} — {' · '.join(meta_bits)}"
+    lines = [header]
+
+    year = media.get("season_year")
+    score = media.get("average_score")
+    info_bits: list[str] = []
+    if year:
+        info_bits.append(f"{i18n.t(lang, 'inspect_year')} : {year}")
+    if score is not None:
+        info_bits.append(f"{i18n.t(lang, 'inspect_score')} : {score}/100")
+
+    cand = db_module.get_candidate(db, media_id)
+    if cand and cand.get("graph_score") is not None:
+        info_bits.append(f"{i18n.t(lang, 'inspect_graph_score')} : {round(float(cand['graph_score']), 3)}")
+    if info_bits:
+        lines.append(" · ".join(info_bits))
+
+    studios = _parse_list(media.get("studios"))
+    if studios:
+        lines.append(f"{i18n.t(lang, 'inspect_studios')} : {', '.join(str(s) for s in studios)}")
+    genres = _parse_list(media.get("genres"))
+    if genres:
+        lines.append(f"{i18n.t(lang, 'inspect_genres')} : {', '.join(str(g) for g in genres)}")
+    tags = _parse_list(media.get("tags"))
+    if tags:
+        lines.append(f"{i18n.t(lang, 'inspect_tags')} : {', '.join(str(t) for t in tags[:15])}")
+
+    if cand:
+        pos = sorted(list(cand.get("positive_sources") or []), key=lambda s: -(s.get("score") or 0))
+        if pos:
+            proches = " · ".join(_format_source_compact(s, settings) for s in pos[:6])
+            lines.append(f"{i18n.t(lang, 'inspect_sources')} : {proches}")
+        neg = list(cand.get("negative_warnings") or [])
+        if neg:
+            warns = " · ".join(_format_source_compact(s, settings) for s in neg[:4])
+            lines.append(f"[red]{i18n.t(lang, 'inspect_warnings')} : {warns}[/red]")
+
+    synopsis = (media.get("description") or "").strip()
+    if synopsis:
+        lines.append(f"\n{i18n.t(lang, 'inspect_synopsis')} :\n{escape(synopsis)}")
+
+    return "\n".join(lines)
+
+
 def execute_tool(
     name: str,
     args: dict[str, Any],
@@ -1386,6 +1617,8 @@ def execute_tool(
             return _franchise(args, connection, settings)
         if name == "find_cross_media_adaptations":
             return _adaptations(args, connection, settings)
+        if name == "inspect_title":
+            return _inspect_title(args, connection, settings)
         return [{"error": f"unknown tool: {name}"}]
     finally:
         connection.close()
@@ -1497,6 +1730,11 @@ def run_agent(
         messages.extend(history[-12:])  # sliding window (last 6 turns)
     messages.append({"role": "user", "content": query})
 
+    relaxed_once = False
+    empty_markers = {
+        i18n.t(settings.language, "no_results"),
+        i18n.t(settings.language, "no_sequels"),
+    }
     for _ in range(MAX_TOOL_ROUNDS):
         response = client.chat.completions.create(
             model=settings.llm_model,
@@ -1546,6 +1784,7 @@ def run_agent(
             messages.append({"role": "assistant", "content": raw_content})
 
         outputs: list[str] = []
+        all_empty = True
         for call_id, name, args in calls:
             if on_tool_call is not None:
                 on_tool_call(name, args)
@@ -1558,13 +1797,23 @@ def run_agent(
                 if not result:
                     content = i18n.t(settings.language, "no_results")
                 else:
+                    all_empty = False
                     has_query = any(item.get("semantic_similarity") is not None for item in result)
                     annotations = _annotate_search(result, client, settings)
                     content = _render_search(result, annotations, has_query, settings)
             else:
                 content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+                if content not in empty_markers:
+                    all_empty = False
             outputs.append(content)
             messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
+
+        if all_empty and not relaxed_once:
+            relaxed_once = True
+            messages.append(
+                {"role": "user", "content": i18n.t(settings.language, "relax_retry_hint")}
+            )
+            continue
 
         # The tool's output IS the answer. The LLM only selects the tool and its
         # parameters; it never re-summarizes the list — that round-trip caused every synthesis

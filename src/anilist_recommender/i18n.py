@@ -86,6 +86,20 @@ _STRINGS = {
         "adapted_from": "adapté de",
         "no_results": "Aucun résultat avec ces filtres.",
         "no_sequels": "Aucune suite trouvée avec ces filtres.",
+        "title_not_found": "Titre introuvable dans la base locale : « {title} ».",
+        "inspect_year": "Année",
+        "inspect_score": "Note moyenne",
+        "inspect_graph_score": "Score graphe",
+        "inspect_studios": "Studios",
+        "inspect_genres": "Genres",
+        "inspect_tags": "Tags",
+        "inspect_sources": "Sources collaboratives",
+        "inspect_warnings": "Avertissements",
+        "inspect_synopsis": "Synopsis",
+        "relax_retry_hint": (
+            "Aucun résultat avec ces filtres. Relâche un seul filtre (ex: longueur, "
+            "année, studio, popularité, tag ou source_pool) et relance l'outil une fois."
+        ),
         "adult_disabled": (
             "Contenu adulte désactivé : ta demande mentionne du contenu hentai/adulte, "
             "mais `allow_adult` est sur `false`.\n"
@@ -131,6 +145,20 @@ _STRINGS = {
         "adapted_from": "adapted from",
         "no_results": "No results with these filters.",
         "no_sequels": "No sequels found with these filters.",
+        "title_not_found": "Title not found in the local database: \"{title}\".",
+        "inspect_year": "Year",
+        "inspect_score": "Average score",
+        "inspect_graph_score": "Graph score",
+        "inspect_studios": "Studios",
+        "inspect_genres": "Genres",
+        "inspect_tags": "Tags",
+        "inspect_sources": "Collaborative sources",
+        "inspect_warnings": "Warnings",
+        "inspect_synopsis": "Synopsis",
+        "relax_retry_hint": (
+            "No results with these filters. Loosen one filter (e.g. length, year, "
+            "studio, popularity, tag, or source_pool) and retry the tool once."
+        ),
         "adult_disabled": (
             "Adult content is disabled: your request mentions hentai/adult content, "
             "but `allow_adult` is `false`.\n"
