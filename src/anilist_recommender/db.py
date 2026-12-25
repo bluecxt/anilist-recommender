@@ -20,7 +20,7 @@ from .scoring import Candidate, Work
 
 # Bump when the stored format changes in a way a stale DB can't satisfy (the
 # CLI's `_require_synced` guard reads this from the `meta` table).
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 CREATE_MEDIA = """
 CREATE TABLE media (
@@ -42,12 +42,14 @@ CREATE TABLE media (
   is_adult INTEGER DEFAULT 0,
   genres TEXT,
   tags TEXT,
+  tag_ranks TEXT,
   studios TEXT,
   description TEXT,
   prequel_id INTEGER,
   parent_id INTEGER,
   is_root INTEGER DEFAULT 1,
   season_number INTEGER,
+  season_year INTEGER,
   franchise_episodes INTEGER
 )
 """
@@ -136,6 +138,14 @@ CREATE TABLE IF NOT EXISTS relations_cache (
 )
 """
 
+CREATE_DISMISSED = """
+CREATE TABLE IF NOT EXISTS dismissed (
+  media_id INTEGER PRIMARY KEY,
+  dismissed_at INTEGER NOT NULL,
+  title TEXT
+)
+"""
+
 
 def connect(path: Any) -> sqlite3.Connection:
     db_path = str(path)
@@ -169,12 +179,14 @@ def reset_schema(db: sqlite3.Connection, embedding_dim: int) -> None:
     )
     db.execute(CREATE_EMBEDDING_CACHE)
     db.execute(CREATE_RELATIONS_CACHE)
+    db.execute(CREATE_DISMISSED)
 
 
 _MEDIA_COLUMNS = (
     "id, type, title_romaji, title_english, title_native, synonyms, format, status, episodes, "
     "duration, chapters, volumes, country_of_origin, average_score, popularity, is_adult, genres, "
-    "tags, studios, description, prequel_id, parent_id, is_root, season_number, franchise_episodes"
+    "tags, tag_ranks, studios, description, prequel_id, parent_id, is_root, season_number, "
+    "season_year, franchise_episodes"
 )
 
 
@@ -198,12 +210,14 @@ def _media_values(media: dict[str, Any]) -> tuple[Any, ...]:
         int(media.get("is_adult") or 0),
         json.dumps(media.get("genres") or []),
         json.dumps(media.get("tags") or []),
+        json.dumps(media.get("tag_ranks") or {}),
         json.dumps(media.get("studios") or []),
         media.get("description") or "",
         media.get("prequel_id"),
         media.get("parent_id"),
         media.get("is_root") if media.get("is_root") is not None else 1,
         media.get("season_number"),
+        media.get("season_year"),
         media.get("franchise_episodes"),
     )
 
@@ -227,7 +241,7 @@ def persist(
     for media in media_rows.values():
         db.execute(
             f"INSERT OR REPLACE INTO media ({_MEDIA_COLUMNS}) "
-            f"VALUES ({','.join('?' * 25)})",
+            f"VALUES ({','.join('?' * 27)})",
             _media_values(media),
         )
 
@@ -401,6 +415,37 @@ def save_relations_cache(
     )
 
 
+# --- Persistent dismissed media --------------------------------------------------------
+
+
+def dismiss_media(db: sqlite3.Connection, media_id: int, title: str | None = None) -> None:
+    db.execute(CREATE_DISMISSED)
+    db.execute(
+        "INSERT OR REPLACE INTO dismissed (media_id, dismissed_at, title) VALUES (?,?,?)",
+        (int(media_id), int(time.time()), title),
+    )
+
+
+def undismiss_media(db: sqlite3.Connection, media_id: int) -> bool:
+    db.execute(CREATE_DISMISSED)
+    cur = db.execute("DELETE FROM dismissed WHERE media_id = ?", (int(media_id),))
+    return cur.rowcount > 0
+
+
+def list_dismissed(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    db.execute(CREATE_DISMISSED)
+    rows = db.execute(
+        "SELECT media_id, dismissed_at, title FROM dismissed ORDER BY dismissed_at DESC, media_id ASC"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def dismissed_ids(db: sqlite3.Connection) -> set[int]:
+    db.execute(CREATE_DISMISSED)
+    rows = db.execute("SELECT media_id FROM dismissed").fetchall()
+    return {int(row["media_id"]) for row in rows}
+
+
 _CANDIDATE_SELECT = """
 SELECT
   c.media_id,
@@ -425,11 +470,14 @@ SELECT
   m.popularity,
   m.genres,
   m.tags,
+  m.tag_ranks,
+  m.studios,
   m.description,
   m.prequel_id,
   m.parent_id,
   m.is_root,
   m.season_number,
+  m.season_year,
   m.franchise_episodes
 FROM candidates c
 JOIN media m ON m.id = c.media_id
@@ -440,6 +488,8 @@ def _row_to_candidate(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     data["genres"] = json.loads(data.get("genres") or "[]")
     data["tags"] = json.loads(data.get("tags") or "[]")
+    data["tag_ranks"] = json.loads(data.get("tag_ranks") or "{}")
+    data["studios"] = json.loads(data.get("studios") or "[]")
     data["positive_sources"] = json.loads(data.get("positive_sources") or "[]")
     data["negative_warnings"] = json.loads(data.get("negative_warnings") or "[]")
     return data
@@ -459,8 +509,8 @@ _CATEGORY_MAP: dict[str, tuple[list[str], str]] = {
 
 _GATE_SQL = (
     "(c.source_pool != 'DISCOVERY' OR ("
-    "(m.prequel_id IS NULL OR m.prequel_id IN (SELECT media_id FROM user_list WHERE status = 'COMPLETED'))"
-    " AND (m.parent_id IS NULL OR m.parent_id IN (SELECT media_id FROM user_list WHERE status = 'COMPLETED'))))"
+    "(m.prequel_id IS NULL OR m.prequel_id IN (SELECT media_id FROM user_list WHERE status IN ('COMPLETED','REPEATING')))"
+    " AND (m.parent_id IS NULL OR m.parent_id IN (SELECT media_id FROM user_list WHERE status IN ('COMPLETED','REPEATING')))))"
 )
 
 
@@ -472,14 +522,19 @@ def search_new_recommendations(
     min_length: int | None = None,
     max_length: int | None = None,
     max_volumes: int | None = None,
+    min_year: int | None = None,
+    max_year: int | None = None,
+    studio: str | None = None,
+    max_popularity: int | None = None,
     source_pool: str = "BOTH",
     only_finished: bool = False,
     required: Sequence[str] | None = None,
     excluded: Sequence[str] | None = None,
-    limit: int = 5,
+    limit: int | None = 5,
     allow_adult: bool = False,
     adult_only: bool = False,
 ) -> list[dict[str, Any]]:
+    db.execute(CREATE_DISMISSED)
     base, length_expr = _CATEGORY_MAP[category]
     conditions = list(base)
     params: list[Any] = []
@@ -505,6 +560,15 @@ def search_new_recommendations(
     if max_volumes is not None:
         conditions.append("(m.volumes IS NOT NULL AND m.volumes <= ?)")
         params.append(max_volumes)
+    if min_year is not None:
+        conditions.append("(m.season_year IS NOT NULL AND m.season_year >= ?)")
+        params.append(min_year)
+    if max_year is not None:
+        conditions.append("(m.season_year IS NOT NULL AND m.season_year <= ?)")
+        params.append(max_year)
+    if max_popularity is not None:
+        conditions.append("(m.popularity IS NOT NULL AND m.popularity <= ?)")
+        params.append(max_popularity)
     if only_finished:
         conditions.append("m.status = 'FINISHED'")
 
@@ -517,9 +581,17 @@ def search_new_recommendations(
     conditions.append(
         "c.media_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')"
     )
+    conditions.append("c.media_id NOT IN (SELECT media_id FROM dismissed)")
 
     sql = _CANDIDATE_SELECT + " WHERE " + " AND ".join(conditions) + " ORDER BY c.graph_score DESC"
     rows = db.execute(sql, params).fetchall()
+
+    candidates = [_row_to_candidate(row) for row in rows]
+    studio_needle = (studio or "").strip().lower()
+    if studio_needle:
+        candidates = [
+            c for c in candidates if any(studio_needle in str(s).lower() for s in (c.get("studios") or []))
+        ]
 
     required_terms = [t.strip().lower() for t in (required or []) if t.strip()]
     excluded_terms = [t.strip().lower() for t in (excluded or []) if t.strip()]
@@ -541,8 +613,7 @@ def search_new_recommendations(
         # Prefer candidates matching ALL required terms first, then relax to ANY.
         all_hits: list[dict[str, Any]] = []
         any_hits: list[dict[str, Any]] = []
-        for row in rows:
-            candidate = _row_to_candidate(row)
+        for candidate in candidates:
             haystack = {g.lower() for g in candidate["genres"]} | {t.lower() for t in candidate["tags"]}
             if excluded_terms and _matches_any(excluded_terms, haystack):
                 continue
@@ -552,8 +623,7 @@ def search_new_recommendations(
                 any_hits.append(candidate)
         results = all_hits + any_hits
     else:
-        for row in rows:
-            candidate = _row_to_candidate(row)
+        for candidate in candidates:
             haystack = {g.lower() for g in candidate["genres"]} | {t.lower() for t in candidate["tags"]}
             if excluded_terms and _matches_any(excluded_terms, haystack):
                 continue
@@ -563,14 +633,13 @@ def search_new_recommendations(
     # of AniList's "Psychological"), which would otherwise return an empty list. Drop the
     # required filter — keeping the excluded one — instead of showing nothing.
     if not results and required_terms:
-        for row in rows:
-            candidate = _row_to_candidate(row)
+        for candidate in candidates:
             haystack = {g.lower() for g in candidate["genres"]} | {t.lower() for t in candidate["tags"]}
             if excluded_terms and _matches_any(excluded_terms, haystack):
                 continue
             results.append(candidate)
 
-    return results[:limit]
+    return results if limit is None else results[:limit]
 
 
 # --- Tool 2: find_unseen_franchise_entries ----------------------------------------------
@@ -779,8 +848,12 @@ def planning_candidates(
     db: sqlite3.Connection, media_type: str | None = None
 ) -> list[dict[str, Any]]:
     """All PLANNING entries stored in `candidates` (for backlog triage)."""
+    db.execute(CREATE_DISMISSED)
     sql = _CANDIDATE_SELECT
-    conditions = ["c.source_pool IN ('PLANNING','BOTH')"]
+    conditions = [
+        "c.source_pool IN ('PLANNING','BOTH')",
+        "c.media_id NOT IN (SELECT media_id FROM dismissed)",
+    ]
     params: list[Any] = []
     if media_type in ("ANIME", "MANGA"):
         conditions.append("m.type = ?")
@@ -801,9 +874,11 @@ def top_by_graph_score(
     *,
     allow_adult: bool = False,
 ) -> list[dict[str, Any]]:
+    db.execute(CREATE_DISMISSED)
     sql = _CANDIDATE_SELECT
     conditions = [
-        "c.media_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')"
+        "c.media_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')",
+        "c.media_id NOT IN (SELECT media_id FROM dismissed)",
     ]
     if not allow_adult:
         conditions.append("(m.is_adult IS NULL OR m.is_adult = 0)")

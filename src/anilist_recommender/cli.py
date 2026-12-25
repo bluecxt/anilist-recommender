@@ -301,23 +301,44 @@ async def _sync(username: str, settings: Settings) -> None:
                         [(w.media_id, w.weight) for w in engaged_works], work_root_of
                     )
                 )
-                taste_vec = embeddings.compute_taste_vector(
-                    [
-                        (vector_by_id[w.media_id], amortized_weights.get(w.media_id, w.weight))
-                        for w in engaged_works
-                        if w.media_id in vector_by_id
-                    ]
-                )
+                global_weighted = [
+                    (vector_by_id[w.media_id], amortized_weights.get(w.media_id, w.weight))
+                    for w in engaged_works
+                    if w.media_id in vector_by_id
+                ]
+                taste_vec = embeddings.compute_taste_vector(global_weighted)
                 if taste_vec is not None:
                     db_module.write_meta(connection, "taste_vector", json.dumps(taste_vec))
-                for mtype, meta_key in (("ANIME", "taste_vector_anime"), ("MANGA", "taste_vector_manga")):
-                    mworks = [w for w in engaged_works if w.media.get("type") == mtype and w.media_id in vector_by_id]
-                    if len(mworks) >= 3:
-                        mvec = embeddings.compute_taste_vector(
-                            [(vector_by_id[w.media_id], amortized_weights.get(w.media_id, w.weight)) for w in mworks]
+                compute_clusters = getattr(embeddings, "compute_taste_clusters", None)
+                if compute_clusters is not None:
+                    global_clusters = compute_clusters(global_weighted, max_k=4)
+                    if global_clusters:
+                        db_module.write_meta(
+                            connection, "taste_clusters", json.dumps(global_clusters)
                         )
+                for mtype, meta_key, cluster_key in (
+                    ("ANIME", "taste_vector_anime", "taste_clusters_anime"),
+                    ("MANGA", "taste_vector_manga", "taste_clusters_manga"),
+                ):
+                    mworks = [
+                        w
+                        for w in engaged_works
+                        if w.media.get("type") == mtype and w.media_id in vector_by_id
+                    ]
+                    if len(mworks) >= 3:
+                        mweighted = [
+                            (vector_by_id[w.media_id], amortized_weights.get(w.media_id, w.weight))
+                            for w in mworks
+                        ]
+                        mvec = embeddings.compute_taste_vector(mweighted)
                         if mvec is not None:
                             db_module.write_meta(connection, meta_key, json.dumps(mvec))
+                        if compute_clusters is not None:
+                            mclusters = compute_clusters(mweighted, max_k=4)
+                            if mclusters:
+                                db_module.write_meta(
+                                    connection, cluster_key, json.dumps(mclusters)
+                                )
 
                 db_module.save_embedding_cache(connection, settings.embedding_model, new_entries)
                 db_module.prune_embedding_cache(connection, settings.embedding_model, set(ids))
@@ -383,6 +404,7 @@ def _require_synced(settings: Settings) -> None:
         "title_native" not in columns
         or "is_adult" not in columns
         or "synonyms" not in columns
+        or "season_year" not in columns
         or version < db_module.SCHEMA_VERSION
     ):
         console.print("[red]Database schema is outdated — run `anilist-rec sync` again.[/red]")
@@ -507,6 +529,28 @@ def profile() -> None:
             anti_table.add_row(item["name"], str(item["count"]), lift)
         console.print(anti_table)
 
+    if profile.get("top_studios"):
+        studios_table = Table(title="Top affinity studios")
+        studios_table.add_column("Studio")
+        studios_table.add_column("Score", justify="right")
+        studios_table.add_column("Count", justify="right")
+        for item in profile["top_studios"][:12]:
+            studios_table.add_row(
+                str(item.get("name", "—")),
+                str(item.get("score", "—")),
+                str(item.get("count", "—")),
+            )
+        console.print(studios_table)
+
+    pref_len = profile.get("preferred_length")
+    if pref_len:
+        if isinstance(pref_len, dict):
+            parts = [f"{k}: {v}" for k, v in pref_len.items() if v is not None]
+            if parts:
+                console.print(f"[bold]Preferred length:[/bold] {' · '.join(parts)}")
+        else:
+            console.print(f"[bold]Preferred length:[/bold] {pref_len}")
+
     console.print(_candidate_table("Top 10 latent — ANIME", top_anime, settings.title_language))
     console.print(_candidate_table("Top 10 latent — MANGA / LN / Manhwa", top_manga, settings.title_language))
 
@@ -533,6 +577,12 @@ def triage(
         rows = db_module.planning_candidates(
             connection, None if media_type == "ALL" else media_type
         )
+        done_ids = {
+            int(r["media_id"])
+            for r in connection.execute(
+                "SELECT media_id FROM user_list WHERE status IN ('COMPLETED','REPEATING')"
+            ).fetchall()
+        }
         taste_sims: dict[int, float] = {}
         if rows:
             for mtype in (("ANIME", "MANGA") if media_type == "ALL" else (media_type,)):
@@ -589,11 +639,15 @@ def triage(
             table.add_column("Taste", justify="right")
         table.add_column("Score", justify="right")
         for idx, item in enumerate(items[:limit], start=1):
+            title_cell = agent.anilist_link(
+                pick_title(item, settings.title_language), item["type"], item["media_id"]
+            )
+            prequel_id = item.get("prequel_id")
+            if prequel_id is not None and int(prequel_id) not in done_ids:
+                title_cell += " [yellow]\\[prequel][/yellow]"
             row_vals = [
                 str(idx),
-                agent.anilist_link(
-                    pick_title(item, settings.title_language), item["type"], item["media_id"]
-                ),
+                title_cell,
                 item["type"],
                 item["format"] or "—",
                 agent._heat(float(item["graph_score"] or 0.0), -10.0, 40.0, f"{item['graph_score']:.2f}"),
@@ -648,14 +702,28 @@ def sequels(
 
     connection = db_module.connect(settings.db_path)
     try:
-        rows = db_module.find_unseen_franchise_entries(
+        pool_rows = db_module.find_unseen_franchise_entries(
             connection,
             source_type=source_type if source_type != "ALL" else "BOTH",
             relation_types=relation_types,
-            limit=limit,
+            limit=max(limit * 4, 60),
+        )
+        prequel_of, parent_of = scoring.derive_prequel_parent_maps(
+            db_module.franchise_triples(connection)
         )
     finally:
         connection.close()
+
+    rows: list[dict] = []
+    root_counts: dict[int, int] = {}
+    for row in pool_rows:
+        root = scoring.chain_root(int(row["source_id"]), prequel_of, parent_of)
+        if root_counts.get(root, 0) >= 2:
+            continue
+        root_counts[root] = root_counts.get(root, 0) + 1
+        rows.append(row)
+        if len(rows) >= limit:
+            break
 
     table = Table(title=f"Unseen franchise entries ({len(rows)})")
     table.add_column("#", justify="right")
@@ -809,6 +877,24 @@ def explain(
         own_total = sum(damped.values())
         stored = float(cand["graph_score"] or 0.0)
         transferred = stored - own_total
+
+        taste_similarity: float | None = None
+        load_clusters = getattr(embeddings, "load_taste_clusters", None)
+        max_cluster_sims = getattr(embeddings, "max_cluster_similarities", None)
+        if load_clusters is not None and max_cluster_sims is not None:
+            clusters = load_clusters(connection, media_type=chosen.get("type"))
+            if clusters:
+                sim_map = max_cluster_sims(
+                    connection, clusters, [media_id], settings.embedding_model
+                )
+                taste_similarity = sim_map.get(media_id)
+        if taste_similarity is None:
+            tvec = embeddings.load_taste_vector(connection, media_type=chosen.get("type"))
+            if tvec:
+                sim_map = embeddings.cosine_similarities_for_ids(
+                    connection, tvec, [media_id], settings.embedding_model
+                )
+                taste_similarity = sim_map.get(media_id)
     finally:
         connection.close()
 
@@ -911,13 +997,48 @@ def explain(
         console.print(f"[red]⚠ recommandé aussi par : {warnings}[/red]")
     console.print()
 
-    # --- quality factor (P2 #10)
-    average = chosen.get("average_score") or 0
-    quality = min(1.0, float(average) / 75.0) if average else 0.5
-    console.print(
-        f"Facteur qualité (bayésien) : {agent._heat(quality, 0.0, 1.0, f'{quality:.2f}')} "
-        "= min(1, note/75)" + (" (note inconnue → neutre 0.5)" if not average else "")
-    )
+    # --- quality factor (Bayesian)
+    average = chosen.get("average_score")
+    popularity = chosen.get("popularity") or 0
+    if average:
+        avg_f = float(average)
+        pop_f = max(0.0, float(popularity))
+        quality = (pop_f * avg_f + 500.0 * 68.0) / (pop_f + 500.0) / 100.0
+        console.print(
+            f"Facteur qualité (bayésien) : {agent._heat(quality, 0.0, 1.0, f'{quality:.2f}')} "
+            f"= ({int(pop_f)}×{avg_f:g} + 500×68) / ({int(pop_f)} + 500) / 100"
+        )
+    else:
+        quality = 0.5
+        console.print(
+            f"Facteur qualité (bayésien) : {agent._heat(quality, 0.0, 1.0, f'{quality:.2f}')} "
+            "(note inconnue → neutre 0.5)"
+        )
+    if taste_similarity is not None:
+        console.print(
+            f"Similarité au profil de goût : "
+            f"{agent._heat(taste_similarity, 0.0, 1.0, f'{taste_similarity:.3f}')}"
+        )
+    try:
+        profile_data = agent.load_profile(settings)
+    except Exception:
+        profile_data = {}
+    anti_map = {
+        str(item["name"]).lower(): item
+        for item in (profile_data.get("anti_tags") or [])
+        if isinstance(item, dict) and item.get("name")
+    }
+    matched_anti = [
+        t for t in (cand.get("tags") or []) if str(t).lower() in anti_map
+    ]
+    if matched_anti:
+        details = ", ".join(
+            f"{t} (×{anti_map[str(t).lower()]['lift']:.2f})"
+            if "lift" in anti_map[str(t).lower()]
+            else str(t)
+            for t in matched_anti
+        )
+        console.print(f"[red]⚠ Anti-tags du profil présents : {details}[/red]")
     console.print()
 
     # --- relations context
@@ -937,6 +1058,100 @@ def explain(
         "[dim]Note : le score final affiché par `ask` dépend du lot filtré au moment de la "
         "requête (normalisation par rang + similarité sémantique + bonus de planning).[/dim]"
     )
+
+
+# --------------------------------------------------------------------------- dismiss
+
+
+@app.command()
+def dismiss(
+    title: str = typer.Argument(None, help="Titre (ou fragment) du média à masquer."),
+    undo: bool = typer.Option(False, "--undo", help="Annuler le masquage d'un média."),
+    show_list: bool = typer.Option(False, "--list", help="Afficher tous les médias masqués."),
+) -> None:
+    """Masquer un média des recommandations (persiste entre les syncs)."""
+    settings = get_settings()
+    _require_synced(settings)
+
+    connection = db_module.connect(settings.db_path)
+    try:
+        if show_list:
+            rows = db_module.list_dismissed(connection)
+            if not rows:
+                console.print("[dim]Aucun média masqué.[/dim]")
+                return
+            table = Table(title=f"Médias masqués ({len(rows)})")
+            table.add_column("ID", justify="right")
+            table.add_column("Title")
+            table.add_column("Dismissed")
+            for row in rows:
+                ts = datetime.fromtimestamp(int(row["dismissed_at"]), tz=timezone.utc).strftime(
+                    "%Y-%m-%d"
+                )
+                table.add_row(str(row["media_id"]), row.get("title") or f"#{row['media_id']}", ts)
+            console.print(table)
+            return
+
+        if not title:
+            console.print("[red]Précise un titre, ou utilise `--list`.[/red]")
+            raise typer.Exit(1)
+
+        needle = title.strip().lower()
+        if undo:
+            dismissed_rows = db_module.list_dismissed(connection)
+            exact = [r for r in dismissed_rows if (r.get("title") or "").strip().lower() == needle]
+            partial = [r for r in dismissed_rows if needle in (r.get("title") or "").strip().lower()]
+            target_row = exact[0] if exact else (partial[0] if len(partial) == 1 else None)
+            if target_row is not None:
+                removed = db_module.undismiss_media(connection, int(target_row["media_id"]))
+                connection.commit()
+                if removed:
+                    console.print(
+                        f"[green]Restauré :[/green] {target_row.get('title') or '#' + str(target_row['media_id'])}"
+                    )
+                    return
+
+        matches = db_module.find_media_by_title(connection, title, limit=10)
+        if not matches:
+            console.print(f"[red]Aucun média trouvé pour « {title} ».[/red]")
+            raise typer.Exit(1)
+        chosen = next(
+            (
+                media
+                for media in matches
+                if any(
+                    (media.get(key) or "").strip().lower() == needle
+                    for key in ("title_romaji", "title_english", "title_native")
+                )
+            ),
+            None,
+        )
+        if chosen is None:
+            if len(matches) > 1:
+                console.print("[yellow]Plusieurs correspondances — précise le titre :[/yellow]")
+                for media in matches:
+                    console.print(
+                        f"  • {pick_title(media, settings.title_language)} "
+                        f"({media['type']}, {media['format'] or '?'})"
+                    )
+                raise typer.Exit(1)
+            chosen = matches[0]
+
+        media_id = int(chosen["id"])
+        display_title = pick_title(chosen, settings.title_language)
+        if undo:
+            removed = db_module.undismiss_media(connection, media_id)
+            connection.commit()
+            if removed:
+                console.print(f"[green]Restauré :[/green] {display_title}")
+            else:
+                console.print(f"[yellow]{display_title} n'était pas masqué.[/yellow]")
+        else:
+            db_module.dismiss_media(connection, media_id, display_title)
+            connection.commit()
+            console.print(f"[green]Masqué :[/green] {display_title} (#{media_id})")
+    finally:
+        connection.close()
 
 
 # --------------------------------------------------------------------------- config
