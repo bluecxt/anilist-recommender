@@ -763,6 +763,18 @@ def _search_new(
     # fill the requested list.
     fetch_limit = min(30, max(target_limit * 2, 12)) if rerank else target_limit
 
+    semantic = (args.get("semantic_query") or "").strip()
+    if adult_request and not semantic:
+        # The model has no adult genre/tag to select, so embed the user's own
+        # request as the vector query to actually surface adult titles.
+        semantic = query
+
+    has_query = bool(semantic)
+    # When semantic similarity or anchor proximity will re-rank the pool, fetch a
+    # broader set than `target_limit` so good matches aren't clipped out before
+    # vector scoring runs.
+    pool_limit = max(fetch_limit, 100) if (has_query or anchor is not None) else fetch_limit
+
     rows = db_module.search_new_recommendations(
         db,
         category=category,
@@ -774,17 +786,11 @@ def _search_new(
         only_finished=_to_bool(args.get("only_finished")),
         required=required,
         excluded=excluded,
-        limit=fetch_limit,
+        limit=pool_limit,
         allow_adult=settings.allow_adult,
         adult_only=adult_only,
     )
-    semantic = (args.get("semantic_query") or "").strip()
-    if adult_request and not semantic:
-        # The model has no adult genre/tag to select, so embed the user's own
-        # request as the vector query to actually surface adult titles.
-        semantic = query
 
-    has_query = bool(semantic)
     similarities: dict[int, float] = {}
     if anchor is not None:
         anchor_title = anchor.get("title_english") or anchor.get("title_romaji") or ""
@@ -806,10 +812,10 @@ def _search_new(
 
     ranked = rank_candidates(rows, similarities, has_query, settings)
     if rerank:
+        ranked = ranked[:fetch_limit]
         print(f"→ logit reranking ({len(ranked)} candidates)…", file=sys.stderr)
         ranked = jev_logit_rerank(client, settings, query, filter_question, ranked)
-        ranked = ranked[:target_limit]
-    return ranked
+    return ranked[:target_limit]
 
 
 def _strip_fences(text: str) -> str:

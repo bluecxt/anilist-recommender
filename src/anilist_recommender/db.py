@@ -453,7 +453,7 @@ def search_new_recommendations(
         "c.media_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')"
     )
 
-    sql = _CANDIDATE_SELECT + " WHERE " + " AND ".join(conditions)
+    sql = _CANDIDATE_SELECT + " WHERE " + " AND ".join(conditions) + " ORDER BY c.graph_score DESC"
     rows = db.execute(sql, params).fetchall()
 
     required_terms = [t.strip().lower() for t in (required or []) if t.strip()]
@@ -636,12 +636,18 @@ def count_candidates(db: sqlite3.Connection) -> int:
 
 
 def top_by_graph_score(
-    db: sqlite3.Connection, limit: int = 10, media_type: str | None = None
+    db: sqlite3.Connection,
+    limit: int = 10,
+    media_type: str | None = None,
+    *,
+    allow_adult: bool = False,
 ) -> list[dict[str, Any]]:
     sql = _CANDIDATE_SELECT
     conditions = [
         "c.media_id NOT IN (SELECT media_id FROM user_list WHERE status != 'PLANNING')"
     ]
+    if not allow_adult:
+        conditions.append("(m.is_adult IS NULL OR m.is_adult = 0)")
     params: list[Any] = []
     if media_type:
         conditions.append("m.type = ?")

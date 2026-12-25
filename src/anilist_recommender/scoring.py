@@ -540,7 +540,10 @@ def build_taste_profile(
     genre_count: dict[str, int] = defaultdict(int)
     tag_score: dict[str, float] = defaultdict(float)
     tag_count: dict[str, int] = defaultdict(int)
+    engaged_tag_count: dict[str, int] = defaultdict(int)
     anti_tag_count: dict[str, int] = defaultdict(int)
+    total_engaged = 0
+    total_anti = 0
 
     favourites: list[dict[str, str | None]] = []
     anime_lengths: list[float] = []
@@ -550,6 +553,10 @@ def build_taste_profile(
         media = work.media
         if work.is_favourite:
             favourites.append({"romaji": media.get("title_romaji"), "english": media.get("title_english")})
+        if work.status != "PLANNING":
+            total_engaged += 1
+            for tag in media.get("tags") or []:
+                engaged_tag_count[tag] += 1
         if work.weight > 0:
             for genre in media.get("genres") or []:
                 genre_score[genre] += work.weight
@@ -558,6 +565,7 @@ def build_taste_profile(
                 tag_score[tag] += work.weight
                 tag_count[tag] += 1
         if work.status == "DROPPED" or work.weight < 0:
+            total_anti += 1
             for tag in media.get("tags") or []:
                 anti_tag_count[tag] += 1
         if work.weight > 0.5:
@@ -570,7 +578,26 @@ def build_taste_profile(
         items = sorted(score_map.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
         return [{"name": name, "score": round(score, 2), "count": count_map[name]} for name, score in items]
 
-    anti_tags = sorted(anti_tag_count.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    # Rank anti-tags by Laplace-smoothed lift (dislike rate with tag / global
+    # dislike rate) so universally common AniList tags don't dominate both
+    # `top_tags` and `anti_tags`.
+    base_rate = total_anti / total_engaged if total_engaged else 0.0
+    min_anti_count = 2 if total_anti >= 5 else 1
+    anti_scored: list[tuple[str, int, float]] = []
+    if base_rate > 0.0:
+        for name, count in anti_tag_count.items():
+            if count < min_anti_count:
+                continue
+            denom = engaged_tag_count.get(name, count)
+            smoothed_rate = (count + 0.5) / (denom + 1.0)
+            lift = smoothed_rate / base_rate
+            if lift > 1.05:
+                anti_scored.append((name, count, lift))
+    anti_scored.sort(key=lambda item: (-item[2], -item[1], item[0]))
+    anti_tags = [
+        {"name": name, "count": count, "lift": round(lift, 2)}
+        for name, count, lift in anti_scored[:10]
+    ]
 
     return {
         "username": username,
@@ -578,7 +605,7 @@ def build_taste_profile(
         "stats": stats,
         "top_genres": top(genre_score, genre_count, 15),
         "top_tags": top(tag_score, tag_count, 15),
-        "anti_tags": [{"name": name, "count": count} for name, count in anti_tags],
+        "anti_tags": anti_tags,
         "preferred_length": {
             "anime_avg_episodes": round(_mean(anime_lengths), 1),
             "manga_avg_chapters": round(_mean(manga_lengths), 1),

@@ -98,9 +98,23 @@ async def _sync(username: str, settings: Settings) -> None:
                                 rec_edges.append((source.media_id, int(rating), target))
                 progress.advance(task, len(chunk))
 
-        # --- 2. franchise relations for engaged works (sequels/prequels/adaptations)
+        # --- 2. franchise relations for engaged works + discovery candidates
+        # Fetching discovery relations closes gaps where a sequel/special has no
+        # link coming from an engaged work (e.g. a multi-hop final special).
         engaged_ids = [w.media_id for w in works if w.status != "PLANNING"]
-        console.print(f"[cyan]Fetching franchise relations for {len(engaged_ids)} works…[/cyan]")
+        engaged_set = set(engaged_ids)
+        discovery_ids = sorted(
+            {
+                int(target["id"])
+                for _, _, target in rec_edges
+                if target and target.get("id") is not None and int(target["id"]) not in engaged_set
+            }
+        )
+        relation_ids = engaged_ids + discovery_ids
+        console.print(
+            f"[cyan]Fetching franchise relations for {len(engaged_ids)} engaged + "
+            f"{len(discovery_ids)} discovery works…[/cyan]"
+        )
         relation_edges: list[tuple[int, str, dict]] = []
         # Two caps govern this chunk: AniList's `Page` silently truncates past 50
         # media (no error → the one-by-one fallback can't catch it), and the 500
@@ -111,9 +125,9 @@ async def _sync(username: str, settings: Settings) -> None:
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
             BarColumn(), TextColumn("{task.completed}/{task.total}"), TimeElapsedColumn(),
         ) as progress:
-            task = progress.add_task("Franchise relations", total=len(engaged_ids))
-            for start in range(0, len(engaged_ids), chunk_size):
-                chunk = engaged_ids[start : start + chunk_size]
+            task = progress.add_task("Franchise relations", total=len(relation_ids))
+            for start in range(0, len(relation_ids), chunk_size):
+                chunk = relation_ids[start : start + chunk_size]
                 try:
                     relation_edges.extend(await client.fetch_relations_chunk(chunk))
                 except gc.AniListError as exc:
@@ -303,8 +317,12 @@ def profile() -> None:
             "SELECT ROUND(AVG(z_score), 3) AS avg_z, ROUND(AVG(affinity_weight), 3) AS avg_w "
             "FROM user_list WHERE status != 'PLANNING'"
         ).fetchone()
-        top_anime = db_module.top_by_graph_score(connection, 10, "ANIME")
-        top_manga = db_module.top_by_graph_score(connection, 10, "MANGA")
+        top_anime = db_module.top_by_graph_score(
+            connection, 10, "ANIME", allow_adult=settings.allow_adult
+        )
+        top_manga = db_module.top_by_graph_score(
+            connection, 10, "MANGA", allow_adult=settings.allow_adult
+        )
     finally:
         connection.close()
 
@@ -340,11 +358,13 @@ def profile() -> None:
         console.print(tags_table)
 
     if profile.get("anti_tags"):
-        anti_table = Table(title="Anti-tags (from drops / negative scores)")
+        anti_table = Table(title="Anti-tags (over-represented in drops / negative scores)")
         anti_table.add_column("Tag")
         anti_table.add_column("Count", justify="right")
+        anti_table.add_column("Lift", justify="right")
         for item in profile["anti_tags"][:10]:
-            anti_table.add_row(item["name"], str(item["count"]))
+            lift = f"×{item['lift']:.2f}" if "lift" in item else "—"
+            anti_table.add_row(item["name"], str(item["count"]), lift)
         console.print(anti_table)
 
     console.print(_candidate_table("Top 10 latent — ANIME", top_anime, settings.title_language))
